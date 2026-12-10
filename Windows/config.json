@@ -209,6 +209,42 @@
       "cmd.aspx"
     ]
   },
+  "upload": {
+    "_comment": "Uploads the collection when the run ends: -UPLOAD CLOUDFLARE (or AWS, CORE; several as CLOUDFLARE,CORE), or enabled=true to upload to default_destinations without the flag. Only short-lived credentials made for this one collection are accepted, and never from this file: for aws/cloudflare, make them on your own machine with New-ForensicatorUploadCredential.ps1 and paste the three $env:FORENSICATOR_UPLOAD_<DESTINATION>_* lines it prints into the PowerShell window before running Forensicator (or paste the values when asked); for core, an upload token from the case page in Core (FORENSICATOR_UPLOAD_CORE_UPLOAD_TOKEN, or asked for). A destination with credentials written here stops the run. Every file is hashed into upload-manifest.json / upload-manifest.sha256 (kept in the output folder) before upload; nothing already on a destination is replaced, and the SHA-256 printed at the end is the receipt to confirm with the recipient. -UPLOADONLY UPLOADONLY finishes an interrupted upload. Unencrypted runs upload one <HOSTNAME>.zip; with -ENCRYPTED, the encrypted archive plus <HOSTNAME>_decryption-key.txt (upload_decryption_key=false to keep the key local, key_destination to send it to another destination). remote_path accepts {case}, {hostname}, {timestamp}, {date}, {operator}; keep {case}/{hostname} before any other value, so credentials can be limited to one collection's folder.",
+    "enabled": false,
+    "default_destinations": [
+      "cloudflare"
+    ],
+    "remote_path": "forensicator/{case}/{hostname}/{timestamp}",
+    "additional_folders": [],
+    "_comment_additional_folders": "Folders (or single files) collected outside Forensicator - disk images, application logs - uploaded with the collection to aws/cloudflare, file by file with their structure, under additional/<folder name>/. Also -UPLOADFOLDER \"D:\\Images,E:\\Logs\". Uploaded as they are: -ENCRYPTED does not encrypt them.",
+    "upload_decryption_key": true,
+    "key_destination": "",
+    "retries": 3,
+    "timeout_seconds": 900,
+    "destinations": {
+      "aws": {
+        "_comment": "Amazon S3. Credentials: New-ForensicatorUploadCredential.ps1 -Provider aws (STS, limited to this collection's folder, no delete).",
+        "bucket": "",
+        "region": "us-east-1",
+        "storage_class": ""
+      },
+      "cloudflare": {
+        "_comment": "Cloudflare R2. Credentials: New-ForensicatorUploadCredential.ps1 -Provider cloudflare (R2 temporary credentials, limited to this collection's folder). jurisdiction: eu or fedramp for those R2 regions.",
+        "account_id": "",
+        "bucket": "",
+        "jurisdiction": ""
+      },
+      "core": {
+        "_comment": "A Forensicator Core installation, through its API: the findings (investigation.zip) become an Investigation and the raw Windows artifacts (-WINARTIFACTS) a Host Artifacts upload, in the case of the upload token. Make the token on the case page in Core (Collector Upload Tokens > New token): it can only add data to that case, expires, and is bound to one host. Core API keys are not accepted. certificate_sha256: the SHA-256 fingerprint of Core's certificate, to trust a self-signed one. With -ENCRYPTED, Core gets the plain data before the collection is encrypted. -UPLOADFOLDER folders do not go to Core.",
+        "url": "https://core.example.com",
+        "send_findings": true,
+        "send_host_artifacts": true,
+        "certificate_sha256": "",
+        "allow_insecure": false
+      }
+    }
+  },
   "ai": {
     "_comment": "Forensicator AI is OFF by default. Set enabled=true and point base_url/model at a local LLM (e.g. Ollama) or a commercial API to get a per-finding verdict in the report's tooltip. provider: ollama | openai | openai_compatible | azure_openai | anthropic. api_key is only needed for openai/openai_compatible/azure_openai/anthropic.",
     "enabled": false,

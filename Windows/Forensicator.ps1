@@ -19,6 +19,9 @@ param(
   [String]$WINARTIFACTS,
   [String]$HASHCHECK,
   [String]$ENCRYPTED,
+  [String]$UPLOAD,
+  [String]$UPLOADFOLDER,
+  [String]$UPLOADONLY,
   [switch]$UPDATE,
   [switch]$VERSION,
   [switch]$DECRYPT,
@@ -450,6 +453,14 @@ if ($USAGE) {
   Write-Host -ForegroundColor Cyan "[!] uses a Volume Shadow Copy snapshot to read locked registry hives, Windows.edb, and wpndatabase.db"
   Write-Host -ForegroundColor DarkCyan '[*] -LOG4J LOG4J             Checks for vulnerable log4j files'
   Write-Host -ForegroundColor DarkCyan '[*] -ENCRYPTED ENCRYPTED     Encrypts Artifacts after collecting them'
+  Write-Host -ForegroundColor DarkCyan '[*] -UPLOAD AWS              Uploads the collection when the run ends: AWS, CLOUDFLARE or CORE (several: CLOUDFLARE,CORE)'
+  Write-Host -ForegroundColor Cyan "[!] uploads take short-lived credentials only: for AWS/CLOUDFLARE make them with New-ForensicatorUploadCredential.ps1 on your own machine; for CORE make an upload token on the case page"
+  Write-Host -ForegroundColor Cyan "[!] destinations are set in config.json (upload.destinations), credentials never are; upload.enabled=true uploads without the flag"
+  Write-Host -ForegroundColor Cyan "[!] with -ENCRYPTED, the decryption key is uploaded too, as <HOSTNAME>_decryption-key.txt (or to upload.key_destination)"
+  Write-Host -ForegroundColor DarkCyan '[*] -UPLOADFOLDER "D:\Images,E:\Logs"   Also uploads these folders or files (disk images, application logs...) with the collection'
+  Write-Host -ForegroundColor Cyan "[!] needs -UPLOAD or upload.enabled; also settable as upload.additional_folders in config.json; uploaded as they are (not encrypted)"
+  Write-Host -ForegroundColor DarkCyan '[*] .\Forensicator.ps1 -UPLOADONLY UPLOADONLY -UPLOAD AWS   Finishes an interrupted upload of the last run (no collection); files already there are skipped'
+  Write-Host -ForegroundColor Cyan "[!] -UPLOADONLY <output folder> for another folder, e.g. one copied from another host"
   Write-Host -ForegroundColor DarkCyan '[*] -HASHCHECK HASHCHECK     Check executable hashes for latest malware'
   Write-Host -ForegroundColor DarkCyan ''
   Write-Host -ForegroundColor DarkCyan 'SWITCHES' 
@@ -629,6 +640,121 @@ $configData = Get-Content $configFile -Raw | ConvertFrom-Json
 # the first New-ForensicatorFinding call so every finding this run gets a
 # verdict when enabled, not just ones collected after some later point.
 Initialize-ForensicatorAiConfig -ConfigData $configData
+
+# ── Upload destinations (-UPLOAD <NAME> or upload.enabled in config.json) ──
+# Checked now, not when the run ends: a destination that is missing from config.json or
+# lacks credentials stops the run before collection instead of after it. Missing secrets
+# are asked for here (hidden input) and kept only in memory.
+$script:UploadDestinations   = @()
+$script:CoreDestinations     = @()
+$script:UploadKeyDestination = $null
+$script:UploadExtraPaths     = @()
+if ($UPLOADFOLDER -and -not ($UPLOAD -or ($configData.upload -and $configData.upload.enabled -eq $true))) {
+    Write-ForensicLog "[!] -UPLOADFOLDER needs a destination: add -UPLOAD AWS (or CLOUDFLARE, CORE), or set upload.enabled in config.json. Nothing was collected." -Level ERROR -Section "UPLOAD"
+    try { Stop-Transcript } catch { }
+    exit 1
+}
+if ($UPLOAD -or ($configData.upload -and $configData.upload.enabled -eq $true)) {
+    try {
+        . "$PSScriptRoot\Forensicator-Share\ForensicatorUpload.ps1"
+        foreach ($uploadName in (Get-ForensicatorUploadTargets -ConfigData $configData -Requested $UPLOAD)) {
+            $uploadDest = Resolve-ForensicatorUploadDestination -ConfigData $configData -Name $uploadName
+            # Forensicator Core gets the data through its API, not as files (see ForensicatorUpload.ps1).
+            if ($uploadDest.type -eq 'core') { $script:CoreDestinations += $uploadDest } else { $script:UploadDestinations += $uploadDest }
+        }
+        foreach ($coreDest in $script:CoreDestinations) {
+            Test-ForensicatorCore $coreDest
+            Write-ForensicLog "[*] Forensicator Core at $($coreDest.url) accepted the upload token" -Level SUCCESS -Section "UPLOAD"
+        }
+        if (($ENCRYPTED -or $UPLOADONLY) -and $configData.upload.key_destination) {
+            $script:UploadKeyDestination = Resolve-ForensicatorUploadDestination -ConfigData $configData -Name $configData.upload.key_destination
+        }
+        # A resumed upload sends what its manifest lists, nothing else.
+        if (-not $UPLOADONLY) { $script:UploadExtraPaths = @(Get-ForensicatorUploadExtraPaths -ConfigData $configData -Requested $UPLOADFOLDER) }
+        if ($script:UploadExtraPaths.Count -gt 0 -and $script:UploadDestinations.Count -eq 0) {
+            throw 'additional folders (-UPLOADFOLDER, upload.additional_folders) go to storage destinations only; Forensicator Core does not take them. Add one, e.g. -UPLOAD CORE,CLOUDFLARE.'
+        }
+        if ($script:UploadExtraPaths.Count -gt 0) {
+            Write-ForensicLog "[*] Additional folders to upload with it: $($script:UploadExtraPaths -join ', ')" -Level INFO -Section "UPLOAD" -Detail "uploaded as they are, not encrypted"
+        }
+        if ($script:UploadDestinations.Count -gt 0 -and -not $UPLOADONLY) {
+            Write-ForensicLog "[*] The collection will be uploaded to $(($script:UploadDestinations | ForEach-Object { $_.name.ToUpper() }) -join ', ') when the run ends" -Level INFO -Section "UPLOAD"
+        }
+        if ($script:CoreDestinations.Count -gt 0 -and -not $UPLOADONLY) {
+            Write-ForensicLog "[*] The findings and raw artifacts will be sent to Forensicator Core when the run ends$(if ($ENCRYPTED) { ', before the collection is encrypted' })" -Level INFO -Section "UPLOAD"
+        }
+    }
+    catch {
+        Write-ForensicLog "[!] Upload is not set up: $($_.Exception.Message)" -Level ERROR -Section "UPLOAD"
+        Write-ForensicLog "[!] Fix the upload setup (config.json, and the credentials set in this window), or run without -UPLOAD. Nothing was collected." -Level ERROR -Section "UPLOAD"
+        try { Stop-Transcript } catch { }
+        exit 1
+    }
+}
+
+# ── -UPLOADONLY: finish an interrupted upload, without collecting anything ──
+# Uses the manifest the earlier run left in its output folder, so the files, their hashes, the
+# remote folder and the receipt are the same; files already on a destination are skipped.
+if ($UPLOADONLY) {
+    $resumeOk = $false
+    $coreOk = $true
+    try {
+        if ($script:UploadDestinations.Count -eq 0 -and $script:CoreDestinations.Count -eq 0) { throw "-UPLOADONLY needs a destination: add -UPLOAD AWS (or CLOUDFLARE, CORE), or set upload.enabled in config.json." }
+        if ($UPLOADFOLDER) { Write-ForensicLog "[!] -UPLOADFOLDER is ignored with -UPLOADONLY: the manifest decides what is uploaded" -Level WARN -Section "UPLOAD" }
+        $resumeDir = if ($UPLOADONLY -match '^(?i)(uploadonly|true|last)$') { "$PSScriptRoot\$env:COMPUTERNAME" } else { $UPLOADONLY }
+
+        # Forensicator Core: what it does not have yet, from the collection itself.
+        if ($script:CoreDestinations.Count -gt 0) {
+            if (-not (Test-Path -LiteralPath (Join-Path $resumeDir 'investigation')) -and (Get-ChildItem -LiteralPath $resumeDir -Filter '*.forensicator' -File -ErrorAction SilentlyContinue)) {
+                Write-ForensicLog "[!] Not sent to Forensicator Core: the collection in $resumeDir is encrypted. Decrypt it and upload investigation.zip and the WindowsArtifacts folder in Core's web interface." -Level ERROR -Section "UPLOAD"
+                $coreOk = $false
+            } else {
+                $im = $null
+                try { $im = Get-Content -LiteralPath (Join-Path $resumeDir 'investigation\metadata.json') -Raw | ConvertFrom-Json } catch { }
+                $coreHost = if ($im -and $im.hostname) { $im.hostname } else { Split-Path $resumeDir -Leaf }
+                $coreCase = @{ reference = $(if ($im) { $im.investigation_id }); title = $(if ($im) { $im.title }); hostname = $coreHost; operator = $(if ($im) { $im.operator }) }
+                $coreMeta = [ordered]@{
+                    case = $coreCase.reference; title = $coreCase.title; operator = $coreCase.operator; hostname = $coreHost
+                    collector = 'Live Forensicator (Windows)'; collector_version = $(if ($im) { $im.collector_version })
+                    collection_start_time = $(if ($im) { $im.collection_start_time }); collection_end_time = $(if ($im) { $im.collection_end_time })
+                    resumed_by = "$env:USERDOMAIN\$env:USERNAME"
+                }
+                foreach ($coreDest in $script:CoreDestinations) {
+                    if (-not (Invoke-ForensicatorCoreUpload -Dest $coreDest -HostFolder $resumeDir -Case $coreCase -Metadata $coreMeta)) { $coreOk = $false }
+                }
+            }
+            $resumeOk = $coreOk
+        }
+
+        if ($script:UploadDestinations.Count -gt 0) {
+            $resumeManifest = Join-Path $resumeDir 'upload-manifest.json'
+            if (-not (Test-Path -LiteralPath $resumeManifest)) {
+                throw "No upload-manifest.json in $resumeDir. -UPLOADONLY finishes an upload that a run with -UPLOAD prepared."
+            }
+            $m = Read-ForensicatorUploadManifest $resumeManifest
+            Write-ForensicLog "[*] Resuming the upload of $($m.hostname), case $($m.case), prepared $($m.manifest_created)" -Level INFO -Section "UPLOAD"
+            $resumeKey = $null
+            if ($m.encrypted -and $m.decryption_key_sha256 -and $configData.upload.upload_decryption_key -ne $false) {
+                $keyTxt = Get-Content -LiteralPath "$PSScriptRoot\key.txt" -Raw -ErrorAction SilentlyContinue
+                if ($keyTxt -match 'KEY IS:\s*(\S+)' -and (Get-ForensicatorKeyFingerprint $Matches[1]) -eq $m.decryption_key_sha256) {
+                    $resumeKey = New-ForensicatorKeyFile -KeyB64 $Matches[1] -Manifest $m
+                } else {
+                    Write-ForensicLog "[!] The decryption key is not uploaded: $PSScriptRoot\key.txt does not hold this archive's key" -Level WARN -Section "UPLOAD"
+                }
+            }
+            try {
+                $resumeOk = (Invoke-ForensicatorUploadSet -Destinations $script:UploadDestinations -KeyDestination $script:UploadKeyDestination -ManifestPath $resumeManifest -KeyEntry $resumeKey) -and $coreOk
+            } finally {
+                if ($resumeKey) { Remove-Item -LiteralPath $resumeKey.Path -Force -ErrorAction SilentlyContinue }
+            }
+        }
+    }
+    catch {
+        Write-ForensicLog "[!] Upload not resumed: $($_.Exception.Message)" -Level ERROR -Section "UPLOAD"
+    }
+    try { Stop-Transcript } catch { }
+    if ($resumeOk) { exit 0 } else { exit 1 }
+}
 
 $Hostname = $env:computername
 
@@ -17357,7 +17483,7 @@ $Metadata = @{
 
   network = @{
     hostname = $env:COMPUTERNAME
-    local_ip = $LocalIPs
+    local_ip = @($LocalIPs)   # an array even for one address (Core expects one)
     domain   = $BelongingDomian
   }
 
@@ -17397,17 +17523,72 @@ $Metadata | ConvertTo-Json -Depth 10 | Out-File $JsonOutputPath -Encoding utf8
 
 
 ################################################################################################################################
+## FORENSICATOR CORE (-UPLOAD CORE)  ###########################################################################################
+################################################################################################################################
+# Core gets the findings (an Investigation) and the raw Windows artifacts (a Host Artifacts
+# upload) through its API. It cannot read an encrypted archive, so with -ENCRYPTED this runs
+# here, before the collection is encrypted; otherwise with the other uploads at the end.
+
+# Chain of custody: who collected what, where, when, with which tool (and its hash).
+function Get-ForensicatorCustodyMetadata {
+    return [ordered]@{
+        case                  = $CASENO
+        title                 = $CaseTitle
+        operator              = $Handler
+        hostname              = $env:COMPUTERNAME
+        domain                = $BelongingDomian
+        ip_addresses          = @($LocalIPs)
+        run_as                = "$env:USERDOMAIN\$env:USERNAME"
+        collector             = "Live Forensicator (Windows)"
+        collector_version     = $localVersion
+        collector_sha256      = $(try { Get-FUFileSha256 $PSCommandPath } catch { $null })
+        collection_start_time = $ForensicatorStartTime
+        collection_end_time   = (Get-Date -Format $ForensicatorDateFormat)
+        timezone              = $Timezone
+        encrypted             = [bool]$ENCRYPTED
+    }
+}
+
+function Send-ForensicatorToCore {
+    $coreAllOk = $true
+    $coreCase = @{ reference = $CASENO; title = $CaseTitle; hostname = $env:COMPUTERNAME; operator = $Handler }
+    $coreMeta = Get-ForensicatorCustodyMetadata
+    foreach ($coreDest in $script:CoreDestinations) {
+        try {
+            if (-not (Invoke-ForensicatorCoreUpload -Dest $coreDest -HostFolder "$PSScriptRoot\$env:COMPUTERNAME" -Case $coreCase -Metadata $coreMeta)) { $coreAllOk = $false }
+        } catch {
+            $coreAllOk = $false
+            Write-ForensicLog "[!] Upload to Forensicator Core failed: $($_.Exception.Message)" -Level ERROR -Section "UPLOAD"
+        }
+    }
+    if (-not $coreAllOk) {
+        if ($ENCRYPTED) {
+            Write-ForensicLog "[!] Not everything reached Forensicator Core, and the collection is about to be encrypted: to send the rest, decrypt it and use Core's web interface" -Level ERROR -Section "UPLOAD"
+        } else {
+            Write-ForensicLog "[!] To finish the Forensicator Core upload later (parts already there are not sent again): .\Forensicator.ps1 -UPLOADONLY UPLOADONLY -UPLOAD $(($script:CoreDestinations | ForEach-Object { $_.name.ToUpper() }) -join ',')" -Level ERROR -Section "UPLOAD"
+        }
+    }
+}
+
+if ($ENCRYPTED -and $script:CoreDestinations.Count -gt 0) {
+    Write-ForensicLog ''
+    Write-ForensicLog "[*] Sending the collection to Forensicator Core before it is encrypted" -Level INFO -Section "UPLOAD"
+    Send-ForensicatorToCore
+}
+
+
+################################################################################################################################
 ## ENCRYPTION SECTION                                       ###################################################################
 ###############################################################################################################################
 
 
 
-if($ENCRYPTED){
-
-    Write-ForensicLog "[*] Archiving artifacts..." -Level INFO -Section "ENCRYPTION" -Detail "Archiving artifacts..."
-
-    $ArtifactFolder = "$PSScriptRoot\$env:COMPUTERNAME"
-    $ZipPath        = "$ArtifactFolder\$env:COMPUTERNAME.zip"
+# ---------------------------------------------------------
+# New-ForensicatorArchive: zips a folder's files (paths relative to it) into $ZipPath,
+# skipping $ZipPath itself. Used by -ENCRYPTED and by the upload of an unencrypted run.
+# ---------------------------------------------------------
+function New-ForensicatorArchive {
+param([string]$ArtifactFolder, [string]$ZipPath)
 
 # ---------------------------------------------------------
 # ZIP — streaming large file support
@@ -17436,7 +17617,8 @@ Push-Location $ArtifactFolder
 # belt-and-suspenders alongside Copy-ForensicFile's own attribute
 # normalization above, in case anything else ever writes a Hidden/System
 # file into the output tree.
-$FileList = Get-ChildItem '*.*' -File -Recurse -Force
+# No '*.*' filter: files without an extension (SAM, SYSTEM, $MFT...) belong in the archive too.
+$FileList = Get-ChildItem -File -Recurse -Force
 
 try{
     # Use ZipArchiveMode::Update so existing entries are preserved
@@ -17510,9 +17692,23 @@ catch{
 finally{
     $WriteArchive.Dispose()
     Write-Progress -Activity "Archiving" -Completed -ErrorAction SilentlyContinue
-    Get-ChildItem * -Exclude *.zip -Recurse | Remove-Item -Force -Recurse -ErrorAction SilentlyContinue
 }
 
+Pop-Location
+}
+
+if($ENCRYPTED){
+
+    Write-ForensicLog "[*] Archiving artifacts..." -Level INFO -Section "ENCRYPTION" -Detail "Archiving artifacts..."
+
+    $ArtifactFolder = "$PSScriptRoot\$env:COMPUTERNAME"
+    $ZipPath        = "$ArtifactFolder\$env:COMPUTERNAME.zip"
+
+New-ForensicatorArchive -ArtifactFolder $ArtifactFolder -ZipPath $ZipPath
+
+# Only the archive stays.
+Push-Location $ArtifactFolder
+Get-ChildItem * -Exclude *.zip -Recurse | Remove-Item -Force -Recurse -ErrorAction SilentlyContinue
 Pop-Location
 
     Write-ForensicLog "[*] Archive complete, encrypting..." -Level INFO -Section "ENCRYPTION" -Detail "Archive complete, encrypting..."
@@ -17767,6 +17963,81 @@ else {
 }
 
 
+
+################################################################################################################################
+## UPLOAD (-UPLOAD <NAME> or upload.enabled)  ###################################################################################
+################################################################################################################################
+# Runs last, once collection, analysis, reports and archives are all done. With -ENCRYPTED it
+# uploads the encrypted archive and the decryption key as a text file; otherwise one zip of
+# the whole <HOSTNAME> folder. A failed upload leaves everything on this host.
+
+if (-not $ENCRYPTED -and $script:CoreDestinations.Count -gt 0) {
+    Write-ForensicLog ''
+    Write-ForensicLog "[*] Sending the collection to Forensicator Core" -Level INFO -Section "UPLOAD"
+    Send-ForensicatorToCore
+}
+
+if ($script:UploadDestinations.Count -gt 0) {
+
+    Write-ForensicLog ''
+    Write-ForensicLog "[*] Preparing the upload" -Level INFO -Section "UPLOAD"
+    $UploadFiles = @()
+    $UploadKeyEntry = $null
+
+    try {
+        # A manifest left by an earlier run must not end up in this run's archive.
+        Remove-Item -LiteralPath "$HostFolder\upload-manifest.json", "$HostFolder\upload-manifest.sha256" -Force -ErrorAction SilentlyContinue
+
+        if ($ENCRYPTED) {
+            $UploadFiles = @(Get-ChildItem -LiteralPath $HostFolder -Filter '*.forensicator' -File -Force -ErrorAction SilentlyContinue |
+                ForEach-Object { @{ Path = $_.FullName; Name = $_.Name } })
+        }
+        else {
+            $UploadZip = "$HostFolder\$env:COMPUTERNAME.zip"
+            if (Test-Path -LiteralPath $UploadZip) { Remove-Item -LiteralPath $UploadZip -Force }
+            Write-ForensicLog "[*] Archiving $HostFolder for upload" -Level INFO -Section "UPLOAD"
+            New-ForensicatorArchive -ArtifactFolder $HostFolder -ZipPath $UploadZip
+            if (Test-Path -LiteralPath $UploadZip) { $UploadFiles = @(@{ Path = $UploadZip; Name = "$env:COMPUTERNAME.zip" }) }
+        }
+        if ($UploadFiles.Count -eq 0) {
+            throw "Nothing to upload: no $(if ($ENCRYPTED) { 'encrypted archive' } else { 'archive' }) in $HostFolder."
+        }
+
+        # Additional folders (disk images, application logs...), file by file, as they are.
+        if ($script:UploadExtraPaths.Count -gt 0) {
+            $UploadFiles = $UploadFiles + @(Get-ForensicatorUploadExtraFiles -Paths $script:UploadExtraPaths)
+        }
+
+        $UploadMetadata = Get-ForensicatorCustodyMetadata
+        $SendKey = $ENCRYPTED -and $KeyB64 -and $configData.upload.upload_decryption_key -ne $false
+        if ($SendKey) { $UploadMetadata.decryption_key_sha256 = Get-ForensicatorKeyFingerprint $KeyB64 }
+
+        $UploadPrefix = Get-ForensicatorUploadPrefix -ConfigData $configData -Values @{
+            case = $CASENO; hostname = $env:COMPUTERNAME; operator = $Handler
+            timestamp = $LogTimestamp; date = (Get-Date -Format 'yyyy-MM-dd')
+        }
+        # The manifest is made and hashed here, before anything leaves the host; a copy stays
+        # in $HostFolder with upload-receipt.txt.
+        $UploadManifestPath = New-ForensicatorUploadManifest -Files $UploadFiles -Prefix $UploadPrefix -Metadata $UploadMetadata -OutDir $HostFolder
+
+        if ($SendKey) {
+            $UploadKeyEntry = New-ForensicatorKeyFile -KeyB64 $KeyB64 -Manifest (Read-ForensicatorUploadManifest $UploadManifestPath)
+        }
+
+        $UploadAllOk = Invoke-ForensicatorUploadSet -Destinations $script:UploadDestinations -KeyDestination $script:UploadKeyDestination `
+            -ManifestPath $UploadManifestPath -KeyEntry $UploadKeyEntry
+        if (-not $UploadAllOk) {
+            Write-ForensicLog "[!] Not every upload succeeded; the files are still in $HostFolder$(if ($ENCRYPTED) { " and the key in $PSScriptRoot\key.txt" })" -Level ERROR -Section "UPLOAD"
+            Write-ForensicLog "[!] To finish it later, without collecting again: .\Forensicator.ps1 -UPLOADONLY UPLOADONLY -UPLOAD $(($script:UploadDestinations | ForEach-Object { $_.name.ToUpper() }) -join ',')" -Level ERROR -Section "UPLOAD"
+        }
+    }
+    catch {
+        Write-ForensicLog "[!] Upload failed: $($_.Exception.Message)" -Level ERROR -Section "UPLOAD"
+    }
+    finally {
+        if ($UploadKeyEntry) { Remove-Item -LiteralPath $UploadKeyEntry.Path -Force -ErrorAction SilentlyContinue }
+    }
+}
 
 Write-ForensicLog ''
 
