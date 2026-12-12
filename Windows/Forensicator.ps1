@@ -5,7 +5,7 @@
 param( 
     
     
-  # Removed in v4.3.0; accepted and ignored so older command lines still run (see below).
+  # Removed in v4.4.0; accepted and ignored so older command lines still run (see below).
   [String]$LOG4J,
   [String]$RAM,
   [String]$EVTX,
@@ -7943,11 +7943,11 @@ else {
 #endregion
 
 
-# -LOG4J (a scan for one CVE, Log4Shell) was removed in v4.3.0: detections tied to one
+# -LOG4J (a scan for one CVE, Log4Shell) was removed in v4.4.0: detections tied to one
 # vulnerability age out. Sigma rules, IOC feeds and Forensicator Core's rules cover exploitation
 # behaviour instead. The flag is still accepted so older command lines keep working.
 if ($LOG4J) {
-  Write-ForensicLog "[!] -LOG4J was removed in v4.3.0 and is ignored: the collection goes on without it" -Level WARN -Section "CORE"
+  Write-ForensicLog "[!] -LOG4J was removed in v4.4.0 and is ignored: the collection goes on without it" -Level WARN -Section "CORE"
 }
 
 #endregion

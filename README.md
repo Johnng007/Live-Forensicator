@@ -70,6 +70,7 @@ docker compose up -d           # then open http://localhost:3000
 * Browser history extraction with IOC matching
 * Investigation archive + structured JSON output for Forensicator Core
 * Optional artifact encryption (AES)
+* Upload when the run ends (`-UPLOAD`) — to Amazon S3, Cloudflare R2, or straight into a Forensicator Core case, with short-lived per-collection credentials, a chain-of-custody manifest and a receipt hash; buckets and tokens are checked before anything is collected
 * Built-in triage: Sigma rule engine (1,400+ community rules, opt-in via `config.json`: `sigma.enabled` — off by default, since it's a real-time scan with meaningful runtime/log-query cost) evaluated against Security/Sysmon Event Logs, known-Event-ID detection, and malware hash matching (e.g., abuse.ch feeds)
 * Detection Insight - a summary of the detection, why it matters, the detection logic, what to look for, and its MITRE mapping
 * Forensicator AI — optional, per-finding AI verdicts from a local (Ollama) or commercial LLM, shown in the report's tooltip
@@ -135,6 +136,7 @@ docker compose up -d           # then open http://localhost:3000
 * Cross-platform forensic artifact collection — Windows, Linux, macOS, and (over SSH) network infrastructure
 * Structured HTML reporting (with dashboards)
 * Optional artifact encryption (Windows, Linux, macOS, and Network Devices)
+* Upload of the collection to Amazon S3, Cloudflare R2 or Forensicator Core when the run ends (Windows) — see the [upload guide](https://docs.forensicator.io/collector/upload/)
 * Built-in triage on every platform — detection of suspicious activity and anomalies as artifacts are collected, not just after the fact
 * Event Log analysis (Windows)
 * Sigma rule integration on the three host platforms — coverage and data source vary by OS; see each platform's section below and its own README. Network Devices uses its own declarative rule engine instead (Sigma's process/event-log model doesn't apply to network-device config auditing) — see its README's Detection Rules section
@@ -281,9 +283,17 @@ On top of collection, Forensicator identifies suspicious activity on the spot th
 ## ✨ Changelog
 
 Full changelog:
-👉 https://docs.forensicator.io/changelog/
+👉 https://docs.forensicator.io/collector/changelog/
 
 ```bash
+Windows: v4.4.0 (December 2026)
+- NEW: -UPLOAD — sends the collection off the host when the run ends: to Amazon S3, Cloudflare R2, or straight into Forensicator Core (findings as an Investigation, -WINARTIFACTS as a Host Artifacts upload), or several at once (-UPLOAD CORE,CLOUDFLARE).
+- NEW: Only short-lived credentials made for one collection are accepted, never from config.json: S3/R2 temporary credentials limited to the collection's folder, or a Core upload token bound to one case and host. New-ForensicatorUploadCredential.ps1 makes them on the analyst's machine.
+- NEW: Chain of custody — every file is hashed into upload-manifest.json/.sha256 before upload, verified on the way and after, never overwritten; the run ends with a receipt hash to confirm with the recipient.
+- NEW: Destinations are checked before anything is collected: each bucket gets a test upload to the collection's own folder (aborted at once, nothing stored), and Core checks the token. A missing bucket, wrong region, unreachable endpoint, or credentials expired or made for another case or host stop the run at the start.
+- NEW: -UPLOADFOLDER uploads additional evidence (disk images, logs) with the collection; -UPLOADONLY finishes an interrupted upload without collecting again.
+- REMOVED: -LOG4J. Checks for a single vulnerability age out; Sigma rules, IOC/hash feeds and Core's detection rules cover exploitation behaviour. The flag is still accepted, with a warning.
+
 Windows: v4.3.0 (October 2026)
 - NEW: Windows Artifact Analysis collection (-WINARTIFACTS, opt-in) — collects the raw Shimcache/Amcache (SYSTEM hive, Amcache.hve), Prefetch (.pf), UserAssist/BAM (NTUSER.DAT), Registry Autoruns (SYSTEM/SOFTWARE), and LNK/Jump List/Shellbag (.lnk, .automaticDestinations-ms/.customDestinations-ms, UsrClass.dat) artifacts Forensicator's Windows Artifact Analysis feature parses server-side. Locked hives are read via a Volume Shadow Copy snapshot (created and removed automatically), falling back to reg.exe save for whatever's loaded if VSS isn't available.
 - NEW: -WINARTIFACTS also collects $MFT and the $UsnJrnl:$J alternate data stream (plus its raw fsutil usn queryjournal metadata) and SRUDB.dat (the SRUM/System Resource Usage Monitor ESE database), along with the HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SRUM\Extensions registry data needed to interpret it — all raw files/streams for offline analysis, not parsed by this script. $MFT, $UsnJrnl:$J, and SRUDB.dat are read via the same VSS snapshot as the locked registry hives; the journal metadata and SRUM registry data are read live and collected regardless of VSS.
