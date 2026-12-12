@@ -465,7 +465,8 @@ function Invoke-FUHttp {
         }
         if ($msg.Length -gt 300) { $msg = $msg.Substring(0, 300) }
         $noRetry = $status -ge 400 -and $status -lt 500 -and $status -notin 408, 429
-        if ($status -eq 501) { $noRetry = $true }
+        # 501: not supported. 3xx: S3's PermanentRedirect (bucket in another region); asking again changes nothing.
+        if ($status -eq 501 -or ($status -ge 300 -and $status -lt 400)) { $noRetry = $true }
         throw (New-FUError "HTTP $status from $($req.RequestUri.Host): $msg" $noRetry $status)
     }
     return $result
@@ -724,6 +725,79 @@ function Send-FUS3File {
         throw (New-FUError "Verification of $Key failed: the bucket holds $(if ($have) { "$($have.Size) bytes with SHA-256 '$($have.Sha256)'" } else { 'nothing' })." $true)
     }
     return 'verified'
+}
+
+# Checked before collection (and before a resumed upload): the endpoint answers, the bucket
+# exists in that account and region, the credentials are valid and unexpired, and they may
+# write to this collection's folder. A multipart upload is started under $Prefix and aborted at
+# once: that takes the same permission as the upload itself (s3:PutObject; R2
+# CreateMultipartUpload/AbortMultipartUpload) and leaves no object behind - nothing to delete
+# with credentials that cannot delete, nothing a retention lock would keep. Throws with a
+# message that names the likely cause. Other destination types are not checked here.
+function Test-ForensicatorUploadDestination {
+    param($Dest, [string]$Prefix)
+    if ($Dest.type -notin 'aws', 'cloudflare') { return }
+    Initialize-FUNetwork
+    $key = "$Prefix/.forensicator-preflight-$([guid]::NewGuid().ToString('N'))"
+    $where = "bucket '$($Dest.bucket)' at $($Dest.endpoint)"
+    try {
+        $init = Invoke-FURetry -Tries $Dest.retries -What "Check of $($Dest.name)" -Action {
+            Invoke-FUS3 -Dest $Dest -Method POST -Key $key -Query @{ uploads = '' }
+        }
+    } catch {
+        throw "Destination '$($Dest.name)', ${where}: $(Get-FUPreflightReason $_.Exception $Dest $Prefix)"
+    }
+    if ($init.Body -notmatch '<UploadId>([^<]+)</UploadId>') {
+        throw "Destination '$($Dest.name)', ${where}: the answer to a test upload had no UploadId; is the endpoint an S3 API?"
+    }
+    $uploadId = $Matches[1]
+    try {
+        [void](Invoke-FURetry -Tries $Dest.retries -What "Cleanup of the check of $($Dest.name)" -Action {
+            Invoke-FUS3 -Dest $Dest -Method DELETE -Key $key -Query @{ uploadId = $uploadId } -AllowStatus @(404)
+        })
+    } catch {
+        Write-FULog "The check of '$($Dest.name)' could not abort its empty test upload ($key): $($_.Exception.Message). It holds no data; a lifecycle rule for incomplete multipart uploads removes it." -Level WARN
+    }
+    Write-FULog "[*] Destination '$($Dest.name)': $where is reachable, and these credentials may write to $Prefix/" -Level SUCCESS
+}
+
+# Why a check failed, from the S3 error code: what the operator should look at.
+function Get-FUPreflightReason {
+    param($Exception, $Dest, [string]$Prefix)
+    $msg = $Exception.Message
+    $status = [int]$Exception.Data['Status']
+    $code = if ($msg -match '^HTTP \d+ from [^:]+: ([A-Za-z]+)') { $Matches[1] } else { '' }
+    $hint = switch -Regex ($code) {
+        '^NoSuchBucket$' {
+            if ($Dest.type -eq 'cloudflare') { "the bucket does not exist in this account. Check bucket, account_id and jurisdiction in config.json." }
+            else { "the bucket does not exist. Check bucket in config.json." }
+            break
+        }
+        '^(PermanentRedirect|AuthorizationHeaderMalformed|IllegalLocationConstraintException|InvalidRegion)$' {
+            "the bucket is in another region than '$($Dest.region)'. Set region in config.json to the bucket's region."
+            break
+        }
+        '^(ExpiredToken|TokenRefreshRequired)$' {
+            'the temporary credentials have expired. Make new ones with New-ForensicatorUploadCredential.ps1.'
+            break
+        }
+        '^(InvalidAccessKeyId|SignatureDoesNotMatch|InvalidToken|InvalidSecurity|Unauthorized)$' {
+            'the credentials are not valid: check that all three lines from New-ForensicatorUploadCredential.ps1 were pasted whole, for this destination, in this window.'
+            break
+        }
+        '^AccessDenied$' {
+            "these credentials may not write to $Prefix/. Make them for this run: -Case must be the run's -CASE and -HostName this computer's name ($env:COMPUTERNAME), for bucket '$($Dest.bucket)'$(if ($Dest.type -eq 'aws') { ', and -SourceIp, if used, must include the address this host goes out from' })."
+            break
+        }
+        default {
+            if ($status -eq 0) { "it could not be reached. Check that this host can reach it over HTTPS (DNS, firewall, proxy)." }
+            elseif ($status -eq 301 -or $status -eq 307) { "the bucket is in another region than '$($Dest.region)'. Set region in config.json to the bucket's region." }
+            elseif ($status -eq 404) { "the bucket was not found. Check bucket$(if ($Dest.type -eq 'cloudflare') { ', account_id and jurisdiction' } else { ' and region' }) in config.json." }
+            elseif ($status -eq 403) { "access was refused: the credentials may be for another bucket, case or host, or expired." }
+            else { 'the test upload failed.' }
+        }
+    }
+    return "$hint ($msg)"
 }
 
 ##############################################################################

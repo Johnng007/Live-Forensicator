@@ -5,6 +5,7 @@
 param( 
     
     
+  # Removed in v4.3.0; accepted and ignored so older command lines still run (see below).
   [String]$LOG4J,
   [String]$RAM,
   [String]$EVTX,
@@ -451,7 +452,6 @@ if ($USAGE) {
   Write-Host -ForegroundColor Cyan "[!] requires the winpmem file in share folder"
   Write-Host -ForegroundColor DarkCyan '[*] -WINARTIFACTS WINARTIFACTS   Collect Windows and application artifacts, including cloud metadata, AV/remote-access logs, Notepad recovery state, and a SHA-256 collection manifest'
   Write-Host -ForegroundColor Cyan "[!] uses a Volume Shadow Copy snapshot to read locked registry hives, Windows.edb, and wpndatabase.db"
-  Write-Host -ForegroundColor DarkCyan '[*] -LOG4J LOG4J             Checks for vulnerable log4j files'
   Write-Host -ForegroundColor DarkCyan '[*] -ENCRYPTED ENCRYPTED     Encrypts Artifacts after collecting them'
   Write-Host -ForegroundColor DarkCyan '[*] -UPLOAD AWS              Uploads the collection when the run ends: AWS, CLOUDFLARE or CORE (several: CLOUDFLARE,CORE)'
   Write-Host -ForegroundColor Cyan "[!] uploads take short-lived credentials only: for AWS/CLOUDFLARE make them with New-ForensicatorUploadCredential.ps1 on your own machine; for CORE make an upload token on the case page"
@@ -733,6 +733,11 @@ if ($UPLOADONLY) {
             }
             $m = Read-ForensicatorUploadManifest $resumeManifest
             Write-ForensicLog "[*] Resuming the upload of $($m.hostname), case $($m.case), prepared $($m.manifest_created)" -Level INFO -Section "UPLOAD"
+            # The same check as before a collection, on the folder the manifest names.
+            $resumeDests = @($script:UploadDestinations) + @($script:UploadKeyDestination | Where-Object { $_ })
+            foreach ($resumeDest in ($resumeDests | Group-Object name | ForEach-Object { $_.Group[0] })) {
+                Test-ForensicatorUploadDestination -Dest $resumeDest -Prefix $m.remote_path
+            }
             $resumeKey = $null
             if ($m.encrypted -and $m.decryption_key_sha256 -and $configData.upload.upload_decryption_key -ne $false) {
                 $keyTxt = Get-Content -LiteralPath "$PSScriptRoot\key.txt" -Raw -ErrorAction SilentlyContinue
@@ -982,6 +987,30 @@ else{
 
 
 #Write-ForensicLog "[*] Starting Forensicator on $env:COMPUTERNAME with parameters: Handler=$Handler, Case=$CASENO, Title=$Ref, Location=$Loc, Description=$Des" -Level INFO -Section "CORE"
+
+# ── Upload: check the S3/R2 destinations, still before anything is collected ──
+# Here and not with the rest of the upload setup, because the collection's folder is built from
+# the case reference, known only now. Each bucket must answer and accept a test upload to this
+# collection's own folder (see Test-ForensicatorUploadDestination), so a missing bucket, a wrong
+# region, or credentials expired or made for another case or host stop the run now, not at the end.
+if ($script:UploadDestinations.Count -gt 0) {
+    try {
+        $preflightPrefix = Get-ForensicatorUploadPrefix -ConfigData $configData -Values @{
+            case = $CASENO; hostname = $env:COMPUTERNAME; operator = $Handler
+            timestamp = $LogTimestamp; date = (Get-Date -Format 'yyyy-MM-dd')
+        }
+        $preflightDests = @($script:UploadDestinations) + @($script:UploadKeyDestination | Where-Object { $_ })
+        foreach ($preflightDest in ($preflightDests | Group-Object name | ForEach-Object { $_.Group[0] })) {
+            Test-ForensicatorUploadDestination -Dest $preflightDest -Prefix $preflightPrefix
+        }
+    }
+    catch {
+        Write-ForensicLog "[!] Upload destination check failed: $($_.Exception.Message)" -Level ERROR -Section "UPLOAD"
+        Write-ForensicLog "[!] Fix it, or run without -UPLOAD. Nothing was collected." -Level ERROR -Section "UPLOAD"
+        try { Stop-Transcript } catch { }
+        exit 1
+    }
+}
 
 
 $ForensicatorDateFormat = "yyyy'-'MM'-'dd HH':'mm':'ss"
@@ -7914,29 +7943,11 @@ else {
 #endregion
 
 
-#############################################################################################################
-#region   View Log4j Paths        ###########################################################################
-#############################################################################################################
-
+# -LOG4J (a scan for one CVE, Log4Shell) was removed in v4.3.0: detections tied to one
+# vulnerability age out. Sigma rules, IOC feeds and Forensicator Core's rules cover exploitation
+# behaviour instead. The flag is still accepted so older command lines keep working.
 if ($LOG4J) {
-  Write-ForensicLog ""
-   
-  Write-ForensicLog "[*] Checking for log4j on all drives .....this may take a while." -Level INFO -Section "LOG4J"
-
-  mkdir "$PSScriptRoot\$env:COMPUTERNAME\artifacts\LOG4J" | Out-Null	
-  # Checking for Log4j
-  $DriveList = (Get-PSDrive -PSProvider FileSystem).Root
-  ForEach ($Drive In $DriveList) {
-    $Log4j = Get-ChildItem $Drive -rec -force -include *.jar -ea 0 | ForEach-Object { select-string 'JndiLookup.class' $_ } | Select-Object -exp Path | Out-File "$PSScriptRoot\$env:COMPUTERNAME\artifacts\LOG4J\$env:computername.txt" -Encoding utf8
-
-  }
-   
-  Write-ForensicLog "[!] Done" -Level SUCCESS -Section "LOG4J"
-   
-   
-} 
-else {
-
+  Write-ForensicLog "[!] -LOG4J was removed in v4.3.0 and is ignored: the collection goes on without it" -Level WARN -Section "CORE"
 }
 
 #endregion
@@ -13855,7 +13866,6 @@ $ExtrasArtifactsFragment = @(
   (New-ExtrasArtifactRow -Label 'EVTX Logs'                   -Folder 'artifacts\EVTX'             -Patterns @('*.evtx')),
   (New-ExtrasArtifactRow -Label 'IIS Logs'                    -Folder 'artifacts\IISLogs'          -Patterns @('*.log')),
   (New-ExtrasArtifactRow -Label 'TomCat Logs'                 -Folder 'artifacts\TomCatLogs'       -Patterns @('*.log')),
-  (New-ExtrasArtifactRow -Label 'Log4j Findings'              -Folder 'artifacts\LOG4J'       -Patterns @('*.txt')),
   (New-ExtrasArtifactRow -Label 'Windows Artifact Analysis'   -Folder 'artifacts\WindowsArtifacts' -Patterns @('*.pf','*.lnk','*.hve','SYSTEM','SOFTWARE','SECURITY','NTUSER.DAT','UsrClass.dat','*.automaticDestinations-ms','*.customDestinations-ms','$mft','$j','srudb.dat','wpndatabase.db','appdb.dat','windows.edb','windows.db','windows-gather.db','windows-gather.db-wal','windows-gather.db-shm','qmgr*.dat','qmgr.db','*.dmp','$i*','activitiescache.db','*.log1','*.log2'))
 
   
