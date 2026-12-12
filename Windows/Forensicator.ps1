@@ -443,14 +443,14 @@ if ($USAGE) {
   Write-Host -ForegroundColor Cyan 'FLAGS'
   Write-Host -ForegroundColor Cyan 'The below sample flags can be added to the Basic Usage'
   Write-Host ''
-  Write-Host -ForegroundColor DarkCyan '[*] -EVTX EVTX               Also grab Event Logs (System/Security/Application as raw .evtx, plus Sysmon/Defender/PowerShell/etc. as Core-ready text logs)'
+  Write-Host -ForegroundColor DarkCyan '[*] -EVTX EVTX               Export every event log channel as raw .evtx (plus archived logs), and the logChannels.channels list as Core-ready Event XML'
   Write-Host -ForegroundColor Cyan "[!] richer channel list is analyst-configurable via config.json: logChannels.channels"
   Write-Host -ForegroundColor DarkCyan '[*] -WEBLOGS WEBLOGS         Also grab Web Logs.'
   Write-Host -ForegroundColor DarkCyan '[*] -PCAP PCAP               Run network tracing and capture PCAP for 120seconds'
   Write-Host -ForegroundColor Cyan "[!] requires the etl2pcapng file in share folder"
   Write-Host -ForegroundColor DarkCyan '[*] -RAM RAM                 Extract RAM Dump'
   Write-Host -ForegroundColor Cyan "[!] requires the winpmem file in share folder"
-  Write-Host -ForegroundColor DarkCyan '[*] -WINARTIFACTS WINARTIFACTS   Collect Windows and application artifacts, including cloud metadata, AV/remote-access logs, Notepad recovery state, and a SHA-256 collection manifest'
+  Write-Host -ForegroundColor DarkCyan '[*] -WINARTIFACTS WINARTIFACTS   Collect Windows and application artifacts, including scheduled task XML, PCA, SetupAPI, User Access Logging, browser databases and WebCache, RDP bitmap cache, PowerShell transcripts, OpenSSH, hosts/firewall logs, WLAN profiles, SCCM logs, WSL, cloud metadata, AV/remote-access logs, Notepad recovery state, and a SHA-256 collection manifest'
   Write-Host -ForegroundColor Cyan "[!] uses a Volume Shadow Copy snapshot to read locked registry hives, Windows.edb, and wpndatabase.db"
   Write-Host -ForegroundColor DarkCyan '[*] -ENCRYPTED ENCRYPTED     Encrypts Artifacts after collecting them'
   Write-Host -ForegroundColor DarkCyan '[*] -UPLOAD AWS              Uploads the collection when the run ends: AWS, CLOUDFLARE or CORE (several: CLOUDFLARE,CORE)'
@@ -6094,6 +6094,435 @@ function Copy-ForensicOptionalSidecars {
     }
 }
 
+function Copy-ForensicDirectory {
+    # Copies every file under SourceDirectory matching Filter into
+    # DestinationDirectory, keeping each file's path relative to the source,
+    # through Copy-ForensicFile (so each one is hashed and recorded in the
+    # collection manifest). Enumerates with .NET, one directory at a time,
+    # so it works on VSS \\?\GLOBALROOT paths and a subfolder that denies
+    # access is recorded and skipped instead of ending the whole copy.
+    # A missing source directory is recorded as Skipped; with -Optional
+    # that is logged at INFO (the artifact simply doesn't exist on this
+    # build or role, e.g. User Access Logging on a workstation).
+    param(
+        [string]$SourceDirectory,
+        [string]$DestinationDirectory,
+        [string]$Label,
+        [string]$Filter = '*',
+        [switch]$NoRecurse,
+        [switch]$Optional
+    )
+    $root = $SourceDirectory.TrimEnd('\')
+    if(-not [System.IO.Directory]::Exists($root)){
+        Add-ArtifactManifestRecord -Label $Label -SourcePath $root -DestinationPath $DestinationDirectory -Status 'Skipped' -Note 'Source directory not present'
+        if($Optional){
+            Write-ForensicLog "[*] $Label not present on this host" -Level INFO -Section 'WINARTIFACTS' -Detail $root
+        } else {
+            Write-ForensicLog "[!] $Label not found at $root — skipping" -Level WARN -Section 'WINARTIFACTS'
+        }
+        return 0
+    }
+
+    $files = [System.Collections.Generic.List[string]]::new()
+    $pending = [System.Collections.Generic.Stack[string]]::new()
+    $pending.Push($root)
+    while($pending.Count -gt 0){
+        $dir = $pending.Pop()
+        try {
+            foreach($f in [System.IO.Directory]::GetFiles($dir, $Filter)){ $files.Add($f) }
+            if(-not $NoRecurse){
+                foreach($d in [System.IO.Directory]::GetDirectories($dir)){ $pending.Push($d) }
+            }
+        }
+        catch {
+            Add-ArtifactManifestRecord -Label "$Label (folder)" -SourcePath $dir -DestinationPath $DestinationDirectory -Status 'Failed' -Note $_.Exception.Message
+            Write-ForensicLog "[!] Could not list $dir for $Label" -Level WARN -Section 'WINARTIFACTS' -Detail $_.Exception.Message
+        }
+    }
+
+    $collected = 0
+    foreach($f in $files){
+        $rel = $f.Substring($root.Length).TrimStart('\')
+        if(Copy-ForensicFile -SourcePath $f -DestinationPath (Join-Path $DestinationDirectory $rel) -Label "$Label ($rel)"){
+            $collected++
+        }
+    }
+    Write-ForensicLog "[+] $Label`: collected $collected of $($files.Count) file(s)" -Level SUCCESS -Section 'WINARTIFACTS'
+    return $collected
+}
+
+function Copy-ForensicBrowserDatabases {
+    # The raw browser databases of one user profile, for Forensicator Core:
+    # history, downloads, search terms, shortcuts, top sites and bookmarks
+    # from the Chromium-based browsers and Firefox, and the WebCache ESE
+    # database (WebCacheV01.dat with its .jfm, checkpoint and transaction
+    # logs) that holds IE/legacy-Edge history and the File Explorer/
+    # file:// access entries it shares with them. UserRoot is the profile
+    # folder, inside a VSS snapshot where one exists: browsers hold these
+    # databases open (and WebCacheV01.dat is held open by the user's own
+    # logon session), so a live copy usually fails.
+    #
+    # IncludeSensitive adds cookies, autofill (Chromium "Web Data"),
+    # Firefox form history and session store: off by default
+    # (winArtifacts.collect_browser_sensitive_data), since they hold
+    # session tokens and personal data. Saved passwords (Login Data,
+    # logins.json, key4.db) are never collected.
+    param(
+        [string]$UserRoot,
+        [string]$Username,
+        [string]$OutRoot,
+        [bool]$IncludeSensitive = $false
+    )
+    $chromiumRoots = [ordered]@{
+        'Chrome'   = 'AppData\Local\Google\Chrome\User Data'
+        'Edge'     = 'AppData\Local\Microsoft\Edge\User Data'
+        'Brave'    = 'AppData\Local\BraveSoftware\Brave-Browser\User Data'
+        'Vivaldi'  = 'AppData\Local\Vivaldi\User Data'
+        'Chromium' = 'AppData\Local\Chromium\User Data'
+        'Opera'    = 'AppData\Roaming\Opera Software\Opera Stable'
+        'OperaGX'  = 'AppData\Roaming\Opera Software\Opera GX Stable'
+    }
+    $chromiumFiles = @('History', 'Shortcuts', 'Top Sites', 'Bookmarks')
+    if($IncludeSensitive){ $chromiumFiles += @('Web Data', 'Network\Cookies', 'Cookies') }
+
+    # Copies a SQLite database and whichever of its -journal/-wal/-shm
+    # files exist (they hold changes not yet written into the database).
+    $copyDb = {
+        param([string]$Source, [string]$Destination, [string]$Label)
+        if(-not [System.IO.File]::Exists($Source)){ return }
+        Copy-ForensicFile -SourcePath $Source -DestinationPath $Destination -Label $Label | Out-Null
+        foreach($suffix in @('-journal', '-wal', '-shm')){
+            if([System.IO.File]::Exists("$Source$suffix")){
+                Copy-ForensicFile -SourcePath "$Source$suffix" -DestinationPath "$Destination$suffix" -Label "$Label$suffix" | Out-Null
+            }
+        }
+    }
+
+    foreach($browser in $chromiumRoots.Keys){
+        $base = Join-Path $UserRoot $chromiumRoots[$browser]
+        if(-not [System.IO.Directory]::Exists($base)){ continue }
+        # A profile is a folder holding History, Bookmarks or Preferences:
+        # "Default", "Profile N", "Guest Profile"... Opera keeps its one
+        # profile in the base folder itself.
+        $profileDirs = @($base) + @(try { [System.IO.Directory]::GetDirectories($base) } catch { @() })
+        foreach($profileDir in $profileDirs){
+            if(-not ([System.IO.File]::Exists("$profileDir\History") -or [System.IO.File]::Exists("$profileDir\Bookmarks") -or [System.IO.File]::Exists("$profileDir\Preferences"))){ continue }
+            $profileName = Split-Path $profileDir -Leaf
+            foreach($file in $chromiumFiles){
+                & $copyDb "$profileDir\$file" (Join-Path $OutRoot "$Username\$browser\$profileName\$file") "$browser $file ($Username/$profileName)"
+            }
+        }
+    }
+
+    $firefoxBase = Join-Path $UserRoot 'AppData\Roaming\Mozilla\Firefox\Profiles'
+    if([System.IO.Directory]::Exists($firefoxBase)){
+        $firefoxFiles = @('places.sqlite')
+        if($IncludeSensitive){ $firefoxFiles += @('cookies.sqlite', 'formhistory.sqlite') }
+        foreach($profileDir in @(try { [System.IO.Directory]::GetDirectories($firefoxBase) } catch { @() })){
+            $profileName = Split-Path $profileDir -Leaf
+            foreach($file in $firefoxFiles){
+                & $copyDb "$profileDir\$file" (Join-Path $OutRoot "$Username\Firefox\$profileName\$file") "Firefox $file ($Username/$profileName)"
+            }
+            if($IncludeSensitive){
+                & $copyDb "$profileDir\sessionstore.jsonlz4" (Join-Path $OutRoot "$Username\Firefox\$profileName\sessionstore.jsonlz4") "Firefox sessionstore.jsonlz4 ($Username/$profileName)"
+                $backups = "$profileDir\sessionstore-backups"
+                if([System.IO.Directory]::Exists($backups)){
+                    Copy-ForensicDirectory -SourceDirectory $backups -DestinationDirectory (Join-Path $OutRoot "$Username\Firefox\$profileName\sessionstore-backups") -Label "Firefox session backups ($Username/$profileName)" -Filter '*.jsonlz4' -NoRecurse -Optional | Out-Null
+                }
+            }
+        }
+    }
+
+    # WebCache: the whole folder, so the database can be recovered to a
+    # consistent state from its transaction logs (V01*.log) and checkpoint.
+    $webCache = Join-Path $UserRoot 'AppData\Local\Microsoft\Windows\WebCache'
+    if([System.IO.Directory]::Exists($webCache)){
+        Copy-ForensicDirectory -SourceDirectory $webCache -DestinationDirectory (Join-Path $OutRoot "$Username\WebCache") -Label "WebCache database ($Username)" -NoRecurse -Optional | Out-Null
+    }
+}
+
+function Copy-ForensicWslDistribution {
+    # One WSL distribution. WSL1 keeps its Linux file system as plain files
+    # under BasePath\rootfs, so the shell histories, account lists and SSH
+    # trust files are copied from there. WSL2 keeps it inside ext4.vhdx,
+    # usually several GB: recorded in the manifest (path, size, times) but
+    # not copied; image it separately when the case needs it. /etc/shadow
+    # and SSH private keys are never collected.
+    param(
+        [string]$BasePath,
+        [string]$DestinationDirectory,
+        [string]$Label
+    )
+    $rootfs = Join-Path $BasePath 'rootfs'
+    if([System.IO.Directory]::Exists($rootfs)){
+        $wanted = [System.Collections.Generic.List[string]]::new()
+        foreach($rel in @('etc\passwd', 'etc\group', 'etc\hostname', 'etc\hosts', 'etc\wsl.conf', 'etc\crontab', 'etc\resolv.conf')){ $wanted.Add($rel) }
+        $userFiles = @('.bash_history', '.zsh_history', '.python_history', '.mysql_history', '.lesshst', '.viminfo', '.ssh\authorized_keys', '.ssh\known_hosts', '.ssh\config')
+        foreach($f in $userFiles){ $wanted.Add("root\$f") }
+        foreach($h in @(try { [System.IO.Directory]::GetDirectories((Join-Path $rootfs 'home')) } catch { @() })){
+            $hn = Split-Path $h -Leaf
+            foreach($f in $userFiles){ $wanted.Add("home\$hn\$f") }
+        }
+        foreach($cronDir in @('var\spool\cron\crontabs', 'etc\cron.d')){
+            foreach($c in @(try { [System.IO.Directory]::GetFiles((Join-Path $rootfs $cronDir)) } catch { @() })){
+                $wanted.Add($c.Substring($rootfs.Length).TrimStart('\'))
+            }
+        }
+        $collected = 0
+        foreach($rel in $wanted){
+            $src = Join-Path $rootfs $rel
+            if(-not [System.IO.File]::Exists($src)){ continue }
+            if(Copy-ForensicFile -SourcePath $src -DestinationPath (Join-Path $DestinationDirectory "rootfs\$rel") -Label "$Label /$($rel -replace '\\','/')"){ $collected++ }
+        }
+        Write-ForensicLog "[+] $Label (WSL1): collected $collected file(s) from rootfs" -Level SUCCESS -Section 'WINARTIFACTS'
+    }
+    $vhdx = Join-Path $BasePath 'ext4.vhdx'
+    if([System.IO.File]::Exists($vhdx)){
+        try {
+            $fi = [System.IO.FileInfo]::new($vhdx)
+            Add-ArtifactManifestRecord -Label "$Label ext4.vhdx" -SourcePath $vhdx -DestinationPath '' -Status 'Skipped' -SizeBytes $fi.Length -SourceCreatedUtc $fi.CreationTimeUtc.ToString('o') -SourceLastWriteUtc $fi.LastWriteTimeUtc.ToString('o') -SourceLastAccessUtc $fi.LastAccessTimeUtc.ToString('o') -Note 'WSL2 virtual disk recorded, not copied: image it separately if the case needs the Linux file system'
+            Write-ForensicLog "[*] $Label is WSL2: ext4.vhdx ($([math]::Round($fi.Length / 1GB, 2)) GB) recorded in the manifest, not copied" -Level INFO -Section 'WINARTIFACTS' -Detail $vhdx
+        }
+        catch {
+            Write-ForensicLog "[!] Could not read $Label ext4.vhdx details" -Level WARN -Section 'WINARTIFACTS' -Detail $_.Exception.Message
+        }
+    }
+}
+
+function Copy-ForensicUserProfileArtifacts {
+    # Per-profile artifacts added in v4.5.0. UserRoot is the profile folder,
+    # inside a VSS snapshot where one exists (mstsc and Explorer hold their
+    # caches open while they run):
+    #  - RDP bitmap cache: tiles of what this user's outbound RDP sessions
+    #    displayed (bcache*.bmc, cache????.bin)
+    #  - PowerShell transcripts in their default places: Documents itself
+    #    (Start-Transcript with no path) and Documents\yyyyMMdd (the
+    #    Transcription policy with no OutputDirectory), OneDrive included
+    #  - OpenSSH: .ssh authorized_keys, known_hosts, config and public keys.
+    #    Private keys are never collected.
+    #  - WSL distributions (see Copy-ForensicWslDistribution) and .wslconfig
+    #  - Thumbcache and IconCache, only with IncludeThumbcache
+    #    (winArtifacts.collect_thumbcache): thumbnails of images and
+    #    documents the user browsed, which can be sensitive.
+    param(
+        [string]$UserRoot,
+        [string]$Username,
+        [string]$OutRoot,
+        [bool]$IncludeThumbcache = $false
+    )
+
+    $rdpCache = Join-Path $UserRoot 'AppData\Local\Microsoft\Terminal Server Client\Cache'
+    if([System.IO.Directory]::Exists($rdpCache)){
+        Copy-ForensicDirectory -SourceDirectory $rdpCache -DestinationDirectory "$OutRoot\RDPCache\$Username" -Label "RDP bitmap cache ($Username)" -NoRecurse | Out-Null
+    }
+
+    foreach($docs in @('Documents', 'OneDrive\Documents')){
+        $docRoot = Join-Path $UserRoot $docs
+        if(-not [System.IO.Directory]::Exists($docRoot)){ continue }
+        $dest = "$OutRoot\PowerShellTranscripts\$Username\$($docs -replace '\\', '_')"
+        $dirs = @($docRoot) + @(try { [System.IO.Directory]::GetDirectories($docRoot) | Where-Object { (Split-Path $_ -Leaf) -match '^\d{8}$' } } catch { @() })
+        foreach($d in $dirs){
+            if(@(try { [System.IO.Directory]::GetFiles($d, 'PowerShell_transcript*.txt') } catch { @() }).Count -eq 0){ continue }
+            $sub = if($d -eq $docRoot){ $dest } else { Join-Path $dest (Split-Path $d -Leaf) }
+            Copy-ForensicDirectory -SourceDirectory $d -DestinationDirectory $sub -Label "PowerShell transcripts ($Username)" -Filter 'PowerShell_transcript*.txt' -NoRecurse | Out-Null
+        }
+    }
+
+    $sshDir = Join-Path $UserRoot '.ssh'
+    if([System.IO.Directory]::Exists($sshDir)){
+        $sshFiles = @('authorized_keys', 'authorized_keys2', 'known_hosts', 'known_hosts.old', 'config') + @(try { [System.IO.Directory]::GetFiles($sshDir, '*.pub') | ForEach-Object { Split-Path $_ -Leaf } } catch { @() })
+        foreach($name in $sshFiles){
+            $src = Join-Path $sshDir $name
+            if([System.IO.File]::Exists($src)){
+                Copy-ForensicFile -SourcePath $src -DestinationPath "$OutRoot\OpenSSH\Users\$Username\$name" -Label "OpenSSH $name ($Username)" | Out-Null
+            }
+        }
+    }
+
+    # WSL: Store-installed distributions keep their files in the package's
+    # LocalState; distributions installed by "wsl --install" on current
+    # builds keep theirs under AppData\Local\wsl\<GUID>.
+    $distros = [System.Collections.Generic.List[object]]::new()
+    $packages = Join-Path $UserRoot 'AppData\Local\Packages'
+    foreach($pkg in @(try { [System.IO.Directory]::GetDirectories($packages) } catch { @() })){
+        $ls = Join-Path $pkg 'LocalState'
+        if([System.IO.Directory]::Exists("$ls\rootfs") -or [System.IO.File]::Exists("$ls\ext4.vhdx")){
+            $distros.Add(@((Split-Path $pkg -Leaf), $ls))
+        }
+    }
+    foreach($w in @(try { [System.IO.Directory]::GetDirectories((Join-Path $UserRoot 'AppData\Local\wsl')) } catch { @() })){
+        if([System.IO.Directory]::Exists("$w\rootfs") -or [System.IO.File]::Exists("$w\ext4.vhdx")){
+            $distros.Add(@((Split-Path $w -Leaf), $w))
+        }
+    }
+    foreach($d in $distros){
+        Copy-ForensicWslDistribution -BasePath $d[1] -DestinationDirectory "$OutRoot\WSL\$Username\$($d[0])" -Label "WSL $($d[0]) ($Username)"
+    }
+    $wslConfig = Join-Path $UserRoot '.wslconfig'
+    if([System.IO.File]::Exists($wslConfig)){
+        Copy-ForensicFile -SourcePath $wslConfig -DestinationPath "$OutRoot\WSL\$Username\.wslconfig" -Label "WSL .wslconfig ($Username)" | Out-Null
+    }
+
+    if($IncludeThumbcache){
+        $explorer = Join-Path $UserRoot 'AppData\Local\Microsoft\Windows\Explorer'
+        if([System.IO.Directory]::Exists($explorer)){
+            Copy-ForensicDirectory -SourceDirectory $explorer -DestinationDirectory "$OutRoot\Thumbcache\$Username" -Label "Thumbcache and IconCache ($Username)" -Filter '*.db' -NoRecurse | Out-Null
+        }
+        $legacyIconCache = Join-Path $UserRoot 'AppData\Local\IconCache.db'
+        if([System.IO.File]::Exists($legacyIconCache)){
+            Copy-ForensicFile -SourcePath $legacyIconCache -DestinationPath "$OutRoot\Thumbcache\$Username\IconCache.db" -Label "IconCache.db ($Username)" | Out-Null
+        }
+    }
+}
+
+function Copy-ForensicSystemExtras {
+    # System-wide artifacts added in v4.5.0. None of these files is held
+    # locked, so they're read from the live file system.
+    param([string]$OutRoot)
+
+    # OpenSSH server: configuration, the keys trusted for administrator
+    # logons, host public keys and the server's own logs. The host private
+    # keys (ssh_host_*_key) are never collected.
+    $sshRoot = "$env:ProgramData\ssh"
+    if([System.IO.Directory]::Exists($sshRoot)){
+        $names = @('sshd_config', 'administrators_authorized_keys', 'ssh_config', 'ssh_known_hosts') + @(try { [System.IO.Directory]::GetFiles($sshRoot, '*.pub') | ForEach-Object { Split-Path $_ -Leaf } } catch { @() })
+        $sshFound = 0
+        foreach($name in $names){
+            $src = Join-Path $sshRoot $name
+            if([System.IO.File]::Exists($src)){
+                $sshFound++
+                Copy-ForensicFile -SourcePath $src -DestinationPath "$OutRoot\OpenSSH\Server\$name" -Label "OpenSSH server $name" | Out-Null
+            }
+        }
+        if([System.IO.Directory]::Exists("$sshRoot\logs")){
+            $sshFound++
+            Copy-ForensicDirectory -SourceDirectory "$sshRoot\logs" -DestinationDirectory "$OutRoot\OpenSSH\Server\logs" -Label 'OpenSSH server logs' | Out-Null
+        }
+        if($sshFound -eq 0){
+            Write-ForensicLog "[*] $sshRoot exists but holds no OpenSSH server configuration (server never set up)" -Level INFO -Section 'WINARTIFACTS'
+        }
+    }
+    else {
+        Write-ForensicLog "[*] OpenSSH server not configured on this host" -Level INFO -Section 'WINARTIFACTS'
+    }
+
+    # Hosts file and its neighbours: name-resolution overrides.
+    $etc = "$env:SystemRoot\System32\drivers\etc"
+    foreach($name in @('hosts', 'hosts.ics', 'lmhosts', 'networks')){
+        $src = Join-Path $etc $name
+        if([System.IO.File]::Exists($src)){
+            Copy-ForensicFile -SourcePath $src -DestinationPath "$OutRoot\Network\etc\$name" -Label "Name resolution file $name" | Out-Null
+        }
+    }
+
+    # Windows Firewall logs: each profile's configured log file and its
+    # .old rollover. Present only where firewall logging is turned on.
+    $fwLogs = [System.Collections.Generic.List[string]]::new()
+    try {
+        foreach($p in @(Get-NetFirewallProfile -ErrorAction Stop)){
+            if($p.LogFileName){ $fwLogs.Add([Environment]::ExpandEnvironmentVariables([string]$p.LogFileName)) }
+        }
+    } catch {}
+    $fwLogs.Add("$env:SystemRoot\System32\LogFiles\Firewall\pfirewall.log")
+    $fwFound = 0
+    foreach($log in @($fwLogs | Sort-Object -Unique)){
+        foreach($f in @($log, "$log.old")){
+            if([System.IO.File]::Exists($f)){
+                $fwFound++
+                Copy-ForensicFile -SourcePath $f -DestinationPath "$OutRoot\Network\Firewall\$(Split-Path $f -Leaf)" -Label "Windows Firewall log $(Split-Path $f -Leaf)" | Out-Null
+            }
+        }
+    }
+    if($fwFound -eq 0){
+        Write-ForensicLog "[*] No Windows Firewall log file found (firewall logging is off by default)" -Level INFO -Section 'WINARTIFACTS'
+    }
+
+    # WLAN profiles: the wireless networks this device has joined. The
+    # stored key (<keyMaterial>) is redacted from each copy, so these
+    # files are not byte-identical to the source: the source file's own
+    # SHA-256 is kept in the manifest note.
+    $wlanRoot = "$env:ProgramData\Microsoft\Wlansvc\Profiles\Interfaces"
+    if([System.IO.Directory]::Exists($wlanRoot)){
+        $wlanCount = 0
+        foreach($f in @(try { [System.IO.Directory]::GetFiles($wlanRoot, '*.xml', [System.IO.SearchOption]::AllDirectories) } catch { @() })){
+            $rel = $f.Substring($wlanRoot.Length).TrimStart('\')
+            $dest = Join-Path "$OutRoot\WLAN" $rel
+            $label = "WLAN profile $rel"
+            try {
+                $sourceHash = (Get-FileHash -LiteralPath $f -Algorithm SHA256 -ErrorAction Stop).Hash
+                $text = [System.IO.File]::ReadAllText($f)
+                $redacted = [regex]::Replace($text, '(?s)(<keyMaterial>).*?(</keyMaterial>)', '${1}REDACTED${2}')
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) -ErrorAction Stop | Out-Null
+                [System.IO.File]::WriteAllText($dest, $redacted, [System.Text.UTF8Encoding]::new($false))
+                $note = if($redacted -ne $text){ "keyMaterial redacted; source SHA-256 $sourceHash" } else { "No keyMaterial present; source SHA-256 $sourceHash" }
+                if(Register-ArtifactOutput -Label $label -SourcePath $f -DestinationPath $dest -Note $note){ $wlanCount++ }
+            }
+            catch {
+                Add-ArtifactManifestRecord -Label $label -SourcePath $f -DestinationPath $dest -Status 'Failed' -Note $_.Exception.Message
+                Write-ForensicLog "[!] Failed to collect $label" -Level WARN -Section 'WINARTIFACTS' -Detail $_.Exception.Message
+            }
+        }
+        Write-ForensicLog "[+] Collected $wlanCount WLAN profile(s), stored keys redacted" -Level SUCCESS -Section 'WINARTIFACTS'
+    }
+    else {
+        Write-ForensicLog "[*] No WLAN profiles on this host" -Level INFO -Section 'WINARTIFACTS'
+    }
+
+    # SCCM/MECM client logs: software deployment, script and application
+    # execution history on managed estates, with their .lo_ rollovers.
+    Copy-ForensicDirectory -SourceDirectory "$env:SystemRoot\CCM\Logs" -DestinationDirectory "$OutRoot\SCCM\Logs" -Label 'SCCM/MECM client logs' -Optional | Out-Null
+
+    # PowerShell transcripts written to a folder set by the Transcription
+    # policy (Windows PowerShell and PowerShell 7, machine and per-user
+    # policy). A folder on a network share is recorded, not copied: it
+    # holds every host's transcripts and is collected from the share.
+    # Transcripts in the default per-user places are collected per profile.
+    $policyDirs = [System.Collections.Generic.List[string]]::new()
+    foreach($key in @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\Transcription',
+                      'HKLM:\SOFTWARE\Policies\Microsoft\PowerShellCore\Transcription',
+                      'Registry::HKEY_USERS\*\Software\Policies\Microsoft\Windows\PowerShell\Transcription',
+                      'Registry::HKEY_USERS\*\Software\Policies\Microsoft\PowerShellCore\Transcription')){
+        foreach($p in @(Get-ItemProperty -Path $key -ErrorAction SilentlyContinue)){
+            if($p.OutputDirectory){ $policyDirs.Add([Environment]::ExpandEnvironmentVariables([string]$p.OutputDirectory).TrimEnd('\')) }
+        }
+    }
+    foreach($dir in @($policyDirs | Sort-Object -Unique)){
+        if($dir -like '\\*'){
+            Add-ArtifactManifestRecord -Label 'PowerShell transcripts (policy folder)' -SourcePath $dir -DestinationPath '' -Status 'Skipped' -Note 'Transcription policy folder is a network share: collect it from the share'
+            Write-ForensicLog "[!] PowerShell transcripts go to a network share ($dir): not copied, collect them from the share" -Level WARN -Section 'WINARTIFACTS'
+            continue
+        }
+        Copy-ForensicDirectory -SourceDirectory $dir -DestinationDirectory "$OutRoot\PowerShellTranscripts\Policy\$($dir -replace '[:\\]+', '_')" -Label "PowerShell transcripts (policy folder $dir)" -Filter 'PowerShell_transcript*.txt' | Out-Null
+    }
+
+    # WSL distribution registrations of every loaded user hive: name,
+    # version and where the files live. Distributions outside the default
+    # per-profile locations (wsl --import to a custom folder) are collected
+    # from here; the default ones were collected per profile.
+    $wslRows = [System.Collections.Generic.List[object]]::new()
+    foreach($k in @(Get-ChildItem -Path 'Registry::HKEY_USERS\*\Software\Microsoft\Windows\CurrentVersion\Lxss' -ErrorAction SilentlyContinue)){
+        $sid = ($k.Name -split '\\')[1]
+        $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+        if(-not $p -or -not $p.BasePath){ continue }
+        $base = ([string]$p.BasePath) -replace '^\\\\\?\\', ''
+        $wslRows.Add([PSCustomObject]@{ UserSid = $sid; DistributionName = $p.DistributionName; Version = $p.Version; BasePath = $base; DistributionId = $k.PSChildName })
+        if($base -notmatch '\\AppData\\Local\\(Packages|wsl)\\'){
+            $name = if($p.DistributionName){ $p.DistributionName } else { $k.PSChildName }
+            Copy-ForensicWslDistribution -BasePath $base -DestinationDirectory "$OutRoot\WSL\Custom\$name" -Label "WSL $name (custom location)"
+        }
+    }
+    if($wslRows.Count -gt 0){
+        try {
+            New-Item -ItemType Directory -Force -Path "$OutRoot\WSL" -ErrorAction Stop | Out-Null
+            $wslRows | Export-Csv -LiteralPath "$OutRoot\WSL\wsl-distributions.csv" -NoTypeInformation -Encoding UTF8
+            Register-ArtifactOutput -Label 'WSL distribution registrations' -SourcePath 'HKU\*\Software\Microsoft\Windows\CurrentVersion\Lxss' -DestinationPath "$OutRoot\WSL\wsl-distributions.csv" -Note 'Built from the Lxss keys of loaded user hives' | Out-Null
+        }
+        catch {
+            Write-ForensicLog "[!] Could not write wsl-distributions.csv" -Level WARN -Section 'WINARTIFACTS' -Detail $_.Exception.Message
+        }
+    }
+}
+
 function Save-ForensicHive {
     # reg.exe save fallback for when VSS isn't available — only reaches
     # hives already loaded into the live registry tree.
@@ -6174,7 +6603,7 @@ if($WINARTIFACTS){
     }
 
     function Register-ArtifactOutput {
-        param([string]$Label, [string]$SourcePath, [string]$DestinationPath)
+        param([string]$Label, [string]$SourcePath, [string]$DestinationPath, [string]$Note = 'SHA-256 calculated from collected output')
         try {
             if(-not (Test-Path -LiteralPath $DestinationPath -PathType Leaf)){
                 Add-ArtifactManifestRecord -Label $Label -SourcePath $SourcePath -DestinationPath $DestinationPath -Status 'Skipped' -Note 'Output file was not created'
@@ -6190,7 +6619,7 @@ if($WINARTIFACTS){
                 return $false
             }
             $script:ArtifactHashIndex[$hash] = $DestinationPath
-            Add-ArtifactManifestRecord -Label $Label -SourcePath $SourcePath -DestinationPath $DestinationPath -Status 'Collected' -Sha256 $hash -SizeBytes $item.Length -OutputCreatedUtc $item.CreationTimeUtc.ToString('o') -OutputLastWriteUtc $item.LastWriteTimeUtc.ToString('o') -OutputAttributes ([string]$item.Attributes) -Note 'SHA-256 calculated from collected output'
+            Add-ArtifactManifestRecord -Label $Label -SourcePath $SourcePath -DestinationPath $DestinationPath -Status 'Collected' -Sha256 $hash -SizeBytes $item.Length -OutputCreatedUtc $item.CreationTimeUtc.ToString('o') -OutputLastWriteUtc $item.LastWriteTimeUtc.ToString('o') -OutputAttributes ([string]$item.Attributes) -Note $Note
             return $true
         }
         catch {
@@ -6215,7 +6644,14 @@ if($WINARTIFACTS){
     $NotificationsOut = "$WinArtifactsRoot\Notifications"
     $BitsOut         = "$WinArtifactsRoot\BITS"
     $TimelineOut     = "$WinArtifactsRoot\Timeline"
+    $BrowserOut      = "$WinArtifactsRoot\Browsers"
+    $UalOut          = "$WinArtifactsRoot\UAL"
+    $TasksOut        = "$WinArtifactsRoot\ScheduledTasks"
+    $PcaOut          = "$WinArtifactsRoot\PCA"
+    $SetupApiOut     = "$WinArtifactsRoot\SetupAPI"
     $optional = $configData.winArtifacts
+    $includeBrowserSensitive = ($optional.collect_browser_sensitive_data -eq $true)
+    $includeThumbcache = ($optional.collect_thumbcache -eq $true)
 
     foreach($dir in @($RegistryOut, $PrefetchOut, $LnkOut, $JumpListAutoOut, $JumpListCustOut, $NtfsOut, $SrumOut, $DefenderOut, $WerOut, $SearchOut, $RecycleBinOut, $NotificationsOut, $BitsOut, $TimelineOut)){
         New-Item -ItemType Directory -Force -Path $dir -ErrorAction SilentlyContinue | Out-Null
@@ -6307,6 +6743,15 @@ if($WINARTIFACTS){
                                        -Label "ActivitiesCache.db ($username/$($cdpDir.Name))" | Out-Null
                 }
             }
+
+            # Raw browser databases and WebCache — held open by the browser
+            # (and WebCacheV01.dat by the logon session), so read here,
+            # through the profile volume's snapshot.
+            Copy-ForensicBrowserDatabases -UserRoot $shadowUserPath -Username $username -OutRoot $BrowserOut -IncludeSensitive $includeBrowserSensitive
+
+            # RDP bitmap cache, PowerShell transcripts, .ssh, WSL and (opt-in)
+            # thumbcache: mstsc and Explorer hold their caches open.
+            Copy-ForensicUserProfileArtifacts -UserRoot $shadowUserPath -Username $username -OutRoot $WinArtifactsRoot -IncludeThumbcache $includeThumbcache
         }
 
         # Windows Search databases — held open by SearchIndexer.exe while
@@ -6372,12 +6817,19 @@ if($WINARTIFACTS){
             Copy-ForensicFile -SourcePath (Join-Path $bitsDownloaderDir $bitsFile) -DestinationPath (Join-Path $BitsOut $bitsFile) -Label "BITS job database ($bitsFile)" | Out-Null
         }
 
+        # User Access Logging (Windows Server): ESE databases (Current.mdb,
+        # SystemIdentity.mdb, one <GUID>.mdb per year) with their logs,
+        # held open by the UAL service. Up to ~2 years of which account
+        # reached this server from which address, per role (SMB, RDP, ...).
+        # Not present on workstations.
+        Copy-ForensicDirectory -SourceDirectory "$shadowRoot\Windows\System32\LogFiles\Sum" -DestinationDirectory $UalOut -Label 'User Access Logging' -NoRecurse -Optional | Out-Null
+
         Remove-ForensicVssSnapshot -Shadow $vssShadow
         foreach($profileShadow in $profileVssShadows.Values){ Remove-ForensicVssSnapshot -Shadow $profileShadow }
         $script:CurrentForensicVssSnapshotId = $null
     }
     else{
-        Write-ForensicLog "[!] No VSS snapshot available — Amcache.hve, any offline user profile's hives, `$MFT, `$UsnJrnl:`$J, SRUDB.dat, and the BITS job database will likely NOT be collected" -Level WARN -Section "WINARTIFACTS"
+        Write-ForensicLog "[!] No VSS snapshot available — Amcache.hve, any offline user profile's hives, `$MFT, `$UsnJrnl:`$J, SRUDB.dat, the BITS job database, User Access Logging, WebCacheV01.dat, the databases of running browsers and the caches of a running RDP client or Explorer will likely NOT be collected" -Level WARN -Section "WINARTIFACTS"
 
         Save-ForensicHive -KeyPath 'HKLM\SYSTEM'   -DestinationPath "$RegistryOut\SYSTEM"   -Label "SYSTEM hive"
         Save-ForensicHive -KeyPath 'HKLM\SOFTWARE' -DestinationPath "$RegistryOut\SOFTWARE" -Label "SOFTWARE hive"
@@ -6495,7 +6947,16 @@ if($WINARTIFACTS){
                                        -Label "ActivitiesCache.db ($username/$($cdpDir.Name))" | Out-Null
                 }
             }
+
+            # Without VSS, a browser that is running (or the user's logon
+            # session, for WebCacheV01.dat) keeps these locked: attempted
+            # as plain copies, failures recorded.
+            Copy-ForensicBrowserDatabases -UserRoot $userPath -Username $username -OutRoot $BrowserOut -IncludeSensitive $includeBrowserSensitive
+            Copy-ForensicUserProfileArtifacts -UserRoot $userPath -Username $username -OutRoot $WinArtifactsRoot -IncludeThumbcache $includeThumbcache
         }
+
+        # User Access Logging — locked by its service; attempted as a plain copy.
+        Copy-ForensicDirectory -SourceDirectory "$env:SystemRoot\System32\LogFiles\Sum" -DestinationDirectory $UalOut -Label 'User Access Logging' -NoRecurse -Optional | Out-Null
     }
 
     # ---------------------------------------------------------
@@ -6548,6 +7009,36 @@ if($WINARTIFACTS){
     catch {
         Write-ForensicLog "[!] Prefetch collection failed" -Level WARN -Section "WINARTIFACTS" -Detail $_.Exception.Message
     }
+
+    # ---------------------------------------------------------
+    # SCHEDULED TASKS — the raw task XML files, not locked. Keeps the
+    # author, registration date, full actions and triggers, and tasks
+    # whose registry entry was tampered with to hide them from listings.
+    # Also the legacy .job files (Windows\Tasks).
+    # ---------------------------------------------------------
+    Copy-ForensicDirectory -SourceDirectory "$env:SystemRoot\System32\Tasks" -DestinationDirectory "$TasksOut\Tasks" -Label 'Scheduled task XML' | Out-Null
+    Copy-ForensicDirectory -SourceDirectory "$env:SystemRoot\Tasks" -DestinationDirectory "$TasksOut\Legacy" -Label 'Scheduled task .job files' -Filter '*.job' -NoRecurse -Optional | Out-Null
+
+    # ---------------------------------------------------------
+    # PROGRAM COMPATIBILITY ASSISTANT (Windows 11 22H2+) — plain-text
+    # execution records with timestamps (PcaAppLaunchDic.txt,
+    # PcaGeneralDb0/1.txt). Not present on older builds.
+    # ---------------------------------------------------------
+    Copy-ForensicDirectory -SourceDirectory "$env:SystemRoot\appcompat\pca" -DestinationDirectory $PcaOut -Label 'Program Compatibility Assistant logs' -NoRecurse -Optional | Out-Null
+
+    # ---------------------------------------------------------
+    # SETUPAPI LOGS — device installation history: the first time each
+    # USB/storage device was connected. setupapi.dev.log plus its
+    # rotated copies and the other setupapi.*.log files.
+    # ---------------------------------------------------------
+    Copy-ForensicDirectory -SourceDirectory "$env:SystemRoot\INF" -DestinationDirectory $SetupApiOut -Label 'SetupAPI logs' -Filter 'setupapi*.log' -NoRecurse | Out-Null
+
+    # ---------------------------------------------------------
+    # OPENSSH SERVER, HOSTS FILE, FIREWALL LOGS, WLAN PROFILES (keys
+    # redacted), SCCM/MECM CLIENT LOGS, POLICY-FOLDER POWERSHELL
+    # TRANSCRIPTS AND WSL REGISTRATIONS — see Copy-ForensicSystemExtras.
+    # ---------------------------------------------------------
+    Copy-ForensicSystemExtras -OutRoot $WinArtifactsRoot
 
     # ---------------------------------------------------------
     # LNK FILES — reuses the file list already enumerated above for
@@ -7678,14 +8169,7 @@ if ($EVTX) {
 
   Write-ForensicLog ""
 	
-  Write-ForensicLog "[*] Gettting hold of some event logs" -Level INFO -Section "EVENTLOGS"
-   
-  # capture the EVENTLOGS
-  # Logs to extract from server
-  $logArray = @("System", "Security", "Application")
-
-  # Grabs the server name to append to the log file extraction
-  $servername = $env:computername
+  Write-ForensicLog "[*] Exporting the event logs" -Level INFO -Section "EVENTLOGS"
 
   # Provide the path with ending "\" to store the log file extraction.
   $destinationpath = "$PSScriptRoot\$env:COMPUTERNAME\artifacts\EVTX\"
@@ -7696,23 +8180,8 @@ if ($EVTX) {
     New-Item -ItemType directory -Path $destinationpath | Out-Null
   }
 
-  # Get the current date in YearMonthDay format
-  $logdate = Get-Date -format yyyyMMddHHmm
-
   # Start Process Timer
   $StopWatch = [system.diagnostics.stopwatch]::startNew()
-
-
-  Foreach ($log in $logArray) {
-	
-    # If using Clear and backup
-    $destination = $destinationpath + $servername + "-" + $log + "-" + $logdate + ".evtx"
-
-    Write-ForensicLog "[!] Finalizing" -Level INFO -Section "EVENTLOGS"
-
-    # Extract each log file listed in $logArray from the local server.
-    wevtutil epl $log $destination
-  }
 
   # ---------------------------------------------------------------------
   # RICHER EVENT CHANNELS — exported as single-line Event XML per line
@@ -7720,9 +8189,9 @@ if ($EVTX) {
   # sysmon/windows-security/windows-powershell — already expect exactly
   # this shape: each line a complete <Event xmlns=...>...</Event> blob,
   # which is what Get-WinEvent's own .ToXml() produces per event). The
-  # legacy raw .evtx export above is left untouched for archival/other
-  # tools; this is a separate, additional export specifically so these
-  # channels are immediately usable in Core's Log Analysis feature.
+  # raw .evtx export of every channel (below) is the complete record;
+  # this is a separate, bounded export specifically so these channels
+  # are immediately usable in Core's Log Analysis feature.
   #
   # Channel list is analyst-configurable via config.json: logChannels.
   # channels (defaults below if unset/empty). Bounded by the existing
@@ -7818,18 +8287,6 @@ if ($EVTX) {
     $safeChannelName = ($channel -replace '[\\/:*?"<>|]', '_')
     $channelOutFile  = Join-Path $LogChannelsOut "$safeChannelName.log"
 
-    # Preserve the complete native channel database as well as the bounded
-    # XML view above. Core channels already have raw exports in the root.
-    if($channel -notin @('System','Security','Application')){
-      $rawOut = Join-Path $LogChannelsOut "$safeChannelName.evtx"
-      & wevtutil.exe epl $channel $rawOut 2>$null
-      if($LASTEXITCODE -eq 0){
-        Write-ForensicLog "[+] Exported raw EVTX channel '$channel'" -Level SUCCESS -Section "EVENTLOGS" -Detail $rawOut
-      } else {
-        Write-ForensicLog "[!] Raw EVTX export failed for channel '$channel' (exit $LASTEXITCODE)" -Level WARN -Section "EVENTLOGS"
-      }
-    }
-
     try {
       $channelEvents |
         ForEach-Object { ($_.ToXml() -replace 'SystemTime="([^"]+)"', "SystemTime='`$1'") } |
@@ -7840,6 +8297,94 @@ if ($EVTX) {
       Write-ForensicLog "[!] Failed to export channel '$channel'" -Level WARN -Section "EVENTLOGS" -Detail $_.Exception.Message
     }
   }
+
+  # ---------------------------------------------------------------------
+  # RAW EVENT LOGS — every channel that holds events, as native .evtx, in
+  # artifacts\EVTX\, under the file name Windows itself uses in
+  # winevt\Logs (a "/" in a channel name is "%4" there:
+  # Microsoft-Windows-Sysmon%4Operational.evtx). Exported with wevtutil
+  # epl rather than copied: the Event Log service holds live .evtx files
+  # open, and epl reads them whole with no VSS snapshot. Analytic and
+  # debug channels are left out (they can't be exported while enabled and
+  # are almost always off).
+  #
+  # Archived logs — Archive-<channel>-<time>.evtx, written when a channel
+  # is set to archive instead of overwrite — belong to no channel any
+  # more, so epl can't reach them; they're copied as plain files into
+  # Archived\, along with any other .evtx in winevt\Logs no channel uses.
+  #
+  # logChannels.export_all_channels = false limits the raw export to the
+  # logChannels.channels list. Every file is hashed into
+  # evtx-export-manifest.csv.
+  # ---------------------------------------------------------------------
+  $exportAllChannels = -not ($null -ne $configData -and $configData.PSObject.Properties["logChannels"] -and $configData.logChannels.export_all_channels -eq $false)
+  $evtxManifest = [System.Collections.Generic.List[object]]::new()
+  $addEvtxRecord = {
+    param([string]$Channel, [string]$File, $Records, [string]$Status, [string]$Note = '')
+    $sha = ''; $size = 0
+    if($File -and $Status -in @('Exported', 'Copied')){
+      try {
+        $sha = (Get-FileHash -LiteralPath $File -Algorithm SHA256 -ErrorAction Stop).Hash
+        $size = (Get-Item -LiteralPath $File -ErrorAction Stop).Length
+      } catch { $Note = "Could not hash: $($_.Exception.Message)" }
+    }
+    $rel = if($File){ $File.Substring($destinationpath.Length) } else { '' }
+    $evtxManifest.Add([pscustomobject]@{ Channel = $Channel; File = $rel; RecordCount = $Records; SizeBytes = $size; SHA256 = $sha; Status = $Status; Note = $Note })
+  }
+
+  $allLogs = @(Get-WinEvent -ListLog * -ErrorAction SilentlyContinue)
+  $rawLogs = @($allLogs | Where-Object { $_.RecordCount -gt 0 -and "$($_.LogType)" -notin @('Analytical', 'Debug') })
+  if(-not $exportAllChannels){ $rawLogs = @($rawLogs | Where-Object { $LogChannels -contains $_.LogName }) }
+  Write-ForensicLog "[*] Exporting $($rawLogs.Count) event log channel(s) as raw .evtx$(if ($exportAllChannels) { ' (every channel holding events)' } else { ' (logChannels.channels only)' })" -Level INFO -Section "EVENTLOGS"
+
+  $rawExported = 0
+  $usedNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+  foreach($log in $rawLogs){
+    $leaf = if($log.LogFilePath){ Split-Path ([Environment]::ExpandEnvironmentVariables($log.LogFilePath)) -Leaf } else { "$($log.LogName -replace '/', '%4').evtx" }
+    $leaf = $leaf -replace '[\\/:*?"<>|]', '_'
+    if(-not $usedNames.Add($leaf)){
+      # Two channels sharing one custom log file: name the second by channel.
+      $leaf = "$(($log.LogName -replace '/', '%4') -replace '[\\/:*?"<>|]', '_').evtx"
+      [void]$usedNames.Add($leaf)
+    }
+    $rawOut = Join-Path $destinationpath $leaf
+    $eplOutput = & wevtutil.exe epl $log.LogName $rawOut /ow:true 2>&1
+    if($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $rawOut)){
+      $rawExported++
+      & $addEvtxRecord $log.LogName $rawOut $log.RecordCount 'Exported'
+    } else {
+      & $addEvtxRecord $log.LogName '' $log.RecordCount 'Failed' "wevtutil exit $LASTEXITCODE`: $(($eplOutput | Out-String).Trim())"
+      Write-ForensicLog "[!] Raw export failed for channel '$($log.LogName)' (exit $LASTEXITCODE)" -Level WARN -Section "EVENTLOGS" -Detail (($eplOutput | Out-String).Trim())
+    }
+  }
+
+  $archivedCopied = 0
+  if($exportAllChannels){
+    $attached = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach($log in $allLogs){ if($log.LogFilePath){ [void]$attached.Add([Environment]::ExpandEnvironmentVariables($log.LogFilePath)) } }
+    $archivedOut = Join-Path $destinationpath 'Archived'
+    foreach($file in @(Get-ChildItem -LiteralPath "$env:SystemRoot\System32\winevt\Logs" -Filter '*.evtx' -File -ErrorAction SilentlyContinue)){
+      if($attached.Contains($file.FullName)){ continue }
+      try {
+        if(-not (Test-Path -LiteralPath $archivedOut)){ New-Item -ItemType Directory -Path $archivedOut -Force | Out-Null }
+        $dest = Join-Path $archivedOut $file.Name
+        Copy-Item -LiteralPath $file.FullName -Destination $dest -Force -ErrorAction Stop
+        $archivedCopied++
+        & $addEvtxRecord '(archived)' $dest '' 'Copied'
+      } catch {
+        & $addEvtxRecord '(archived)' '' '' 'Failed' "$($file.Name): $($_.Exception.Message)"
+        Write-ForensicLog "[!] Could not copy archived log $($file.Name)" -Level WARN -Section "EVENTLOGS" -Detail $_.Exception.Message
+      }
+    }
+  }
+
+  try {
+    $evtxManifest | Export-Csv -LiteralPath (Join-Path $destinationpath 'evtx-export-manifest.csv') -NoTypeInformation -Encoding UTF8
+  } catch {
+    Write-ForensicLog "[!] Could not write evtx-export-manifest.csv" -Level WARN -Section "EVENTLOGS" -Detail $_.Exception.Message
+  }
+  $rawBytes = ($evtxManifest | Measure-Object SizeBytes -Sum).Sum
+  Write-ForensicLog "[+] Exported $rawExported of $($rawLogs.Count) event log channel(s)$(if ($archivedCopied) { " and copied $archivedCopied archived log(s)" }), $([Math]::Round($rawBytes / 1MB, 1)) MB" -Level SUCCESS -Section "EVENTLOGS" -Detail $destinationpath
 
   Write-ForensicLog "[!] Done" -Level SUCCESS -Section "EVENTLOGS"
   # End Code

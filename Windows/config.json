@@ -24,6 +24,8 @@
     "max_events_per_channel": 50000
   },
   "logChannels": {
+    "_comment": "-EVTX exports every event log channel holding events as raw .evtx (plus archived logs), and the channels listed here also as single-line Event XML for Core's Log Analysis. export_all_channels=false limits the raw export to this list.",
+    "export_all_channels": true,
     "channels": [
       "System",
       "Security",
@@ -51,7 +53,11 @@
     "collect_recycle_payloads": false,
     "recycle_payload_max_size_mb": 100,
     "collect_additional_ntfs_volumes": false,
-    "collect_wbem_repository": false
+    "collect_wbem_repository": false,
+    "_comment_browser": "Raw browser databases (history, downloads, shortcuts, top sites, bookmarks, WebCacheV01.dat) are always collected with -WINARTIFACTS. collect_browser_sensitive_data adds cookies, autofill (Web Data), Firefox form history and session store, which hold session tokens and personal data. Saved passwords are never collected.",
+    "collect_browser_sensitive_data": false,
+    "_comment_thumbcache": "Thumbcache and IconCache databases (Explorer thumbnails of images and documents the user browsed, which survive deletion of the originals). Can hold sensitive images, so off by default.",
+    "collect_thumbcache": false
   },
   "applicationArtifacts": {
     "_comment": "Collected with -WINARTIFACTS. Defaults collect client metadata and logs, not cloud-synced documents. May contain personal data or authentication-adjacent metadata. Custom targets accept name, paths, optional file_patterns, and optional max_file_size_mb.",

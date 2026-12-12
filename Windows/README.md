@@ -28,8 +28,8 @@ It enables:
 
 Key capabilities include:
 
-* Windows Artifact Analysis collection — raw Shimcache/Amcache/Prefetch/UserAssist/BAM/Autoruns/LNK/Jump List/Shellbag/$MFT/$UsnJrnl/SRUM/Defender quarantine/WER/Windows Search database/Recycle Bin/Notifications/BITS/Windows Timeline artifacts for Forensicator Core, plus each registry hive's own `.LOG1`/`.LOG2` transaction logs for Core to replay into a more complete hive
-* Event Log collection (targeted Event IDs), plus a configurable richer channel export (Sysmon, Defender Operational, PowerShell, TaskScheduler, WMI-Activity, BITS-Client, RDP, etc.) ready for Forensicator-Core's Log Analysis feature
+* Windows Artifact Analysis collection — raw Shimcache/Amcache/Prefetch/UserAssist/BAM/Autoruns/LNK/Jump List/Shellbag/$MFT/$UsnJrnl/SRUM/Defender quarantine/WER/Windows Search database/Recycle Bin/Notifications/BITS/Windows Timeline/scheduled task XML/PCA/SetupAPI/User Access Logging/browser database and WebCache/RDP bitmap cache/PowerShell transcript/OpenSSH/hosts and firewall log/WLAN profile/SCCM log/WSL artifacts for Forensicator Core, plus each registry hive's own `.LOG1`/`.LOG2` transaction logs for Core to replay into a more complete hive
+* Event Log collection: every event log channel exported as raw `.evtx` with `-EVTX` (plus archived logs, with a hash manifest), and a configurable channel list (Sysmon, Defender Operational, PowerShell, TaskScheduler, WMI-Activity, BITS-Client, RDP, etc.) also as Event XML ready for Forensicator-Core's Log Analysis feature
 * Browser history extraction and IOC matching
 * Built-in triage: Sigma rule integration (opt-in, off by default — see `config.json`: `sigma.enabled`) and malware hash matching (e.g., abuse.ch feeds)
 * Forensicator AI — optional, per-finding AI verdicts from a local or commercial LLM
@@ -277,8 +277,21 @@ Raw artifact files for upload to Forensicator Core's Host Artifacts feature (*Up
 * Notification platform database — `wpndatabase.db` (or the older `appdb.dat`) per profile
 * BITS job database — `qmgr0.dat`/`qmgr1.dat`, or `qmgr.db` on builds that use the newer ESE-based store
 * Windows Timeline database — `ActivitiesCache.db` per user profile, under a randomly-named `ConnectedDevicesPlatform\<UUID>\` subfolder this collector globs for
+* Scheduled tasks — the raw task XML files under `C:\Windows\System32\Tasks` (author, registration date, actions, triggers) and legacy `.job` files
+* Program Compatibility Assistant — `PcaAppLaunchDic.txt` / `PcaGeneralDb*.txt` execution records (Windows 11 22H2+)
+* SetupAPI logs — `setupapi.dev.log` and the other `setupapi*.log` files: when each USB or other device was first installed
+* User Access Logging — `C:\Windows\System32\LogFiles\Sum` (Windows Server): up to ~2 years of which account reached the server from where
+* Browser databases — per profile, Chromium-based browsers' `History`/`Shortcuts`/`Top Sites`/`Bookmarks` and Firefox's `places.sqlite`, with their journals, plus the `WebCache` folder (`WebCacheV01.dat`). Cookies, autofill, form history and session store only with `winArtifacts.collect_browser_sensitive_data`; saved passwords are never collected
+* RDP bitmap cache — per profile `Terminal Server Client\Cache` tiles of what outbound RDP sessions showed
+* PowerShell transcripts — the `Transcription` policy folder (not a network share) and each profile's default `Documents` locations
+* OpenSSH — `C:\ProgramData\ssh` configuration, `administrators_authorized_keys`, host public keys and logs, plus each profile's `.ssh` `authorized_keys`/`known_hosts`/`config`/`*.pub`; private keys are never collected
+* Hosts file and Windows Firewall logs (where firewall logging is on)
+* WLAN profiles — the wireless networks the device joined, with the stored key redacted from each copy
+* SCCM/MECM client logs — `C:\Windows\CCM\Logs` where the ConfigMgr client is installed
+* WSL — WSL1 shell histories, account lists and crontabs from `rootfs`; WSL2 `ext4.vhdx` recorded in the manifest, not copied; `.wslconfig` and `wsl-distributions.csv`
+* Thumbcache and IconCache — only with `winArtifacts.collect_thumbcache`
 
-`SYSTEM`/`SOFTWARE`/`SAM`/`SECURITY`/`DEFAULT`/`Amcache.hve` (and their `.LOG1`/`.LOG2` transaction logs), NTUSER.DAT/UsrClass.dat (and their own `.LOG1`/`.LOG2`)/`wpndatabase.db`/`ActivitiesCache.db`, `$MFT`, `$UsnJrnl:$J`, `SRUDB.dat`, `$LogFile`, and Windows Search databases are read through a Volume Shadow Copy when available. If VSS isn't available, loaded registry hives fall back to `reg.exe save`; other locked files are attempted as plain copies where possible, with failures logged. Memory files are a separate opt-in live-volume copy and may be inaccessible while Windows is running. Additional-volume NTFS collection is also opt-in and limited to local drive-letter volumes.
+`SYSTEM`/`SOFTWARE`/`SAM`/`SECURITY`/`DEFAULT`/`Amcache.hve` (and their `.LOG1`/`.LOG2` transaction logs), NTUSER.DAT/UsrClass.dat (and their own `.LOG1`/`.LOG2`)/`wpndatabase.db`/`ActivitiesCache.db`, `$MFT`, `$UsnJrnl:$J`, `SRUDB.dat`, `$LogFile`, User Access Logging, `WebCacheV01.dat`, the browser databases, and Windows Search databases are read through a Volume Shadow Copy when available. If VSS isn't available, loaded registry hives fall back to `reg.exe save`; other locked files are attempted as plain copies where possible, with failures logged. Memory files are a separate opt-in live-volume copy and may be inaccessible while Windows is running. Additional-volume NTFS collection is also opt-in and limited to local drive-letter volumes.
 
 Registry transaction sidecars are enumerated from each source directory before collection. A sidecar that is absent is recorded as `Skipped` in the manifest at INFO level, since `.LOG1`/`.LOG2` files are optional and may not exist for every hive. VSS file copies use .NET file I/O and source probes so failures include the snapshot ID, parent-directory status, source-file status, and underlying exception. If a user profile resides on a different drive volume, the collector attempts a separate VSS snapshot for that volume; when it cannot create one, the profile hives are explicitly recorded as skipped with the volume identified.
 
@@ -319,7 +332,7 @@ The collector writes `artifact-collection-manifest.csv`, `artifact-collection-ma
 * Web server logs (IIS, Tomcat)
 * Browser history (all users)
 * Ransomware pattern detection
-* EVTX export — System/Security/Application as raw `.evtx` (archival), plus a configurable richer channel list exported both as raw `.evtx` and Core-ready single-line Event XML (`config.json`: `logChannels.channels`). XML remains time/event-count bounded; native EVTX is a full channel export.
+* EVTX export — every event log channel holding events as raw `.evtx`, named as in `winevt\Logs`, plus archived logs and an `evtx-export-manifest.csv` with each file's SHA-256; the channels in `logChannels.channels` are also exported as Core-ready single-line Event XML (time/event-count bounded). `logChannels.export_all_channels: false` limits the raw export to that list.
 * Detection Insight into each collected data with Mitre Mapping.
 * Structured per-check JSON output under `investigation/`, for Forensicator Core upload
 * Investigation archive — a hashed, zipped copy of the investigation folder with a Readme pointing to Forensicator Core for automated analysis

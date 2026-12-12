@@ -64,8 +64,8 @@ docker compose up -d           # then open http://localhost:3000
 
 ### 🖳 Windows (PowerShell)
 
-* Raw artifact collection for Core's Host Artifacts (`-WINARTIFACTS`, opt-in) — raw Shimcache/Amcache/Prefetch/UserAssist/BAM/Autoruns/LNK/Jump List/Shellbag/$MFT/$UsnJrnl/SRUM/Defender quarantine/WER/Windows Search database/Recycle Bin/Notifications/BITS/Windows Timeline artifacts, plus each registry hive's own `.LOG1`/`.LOG2` transaction logs for Forensicator Core to replay into a more complete hive — all via a Volume Shadow Copy snapshot to reach locked registry hives, $MFT, $UsnJrnl:$J, SRUDB.dat, Windows.edb, wpndatabase.db, and ActivitiesCache.db
-* Advanced Event Log collection — System/Security/Application as raw .evtx, plus a configurable, richer channel list (Sysmon, Defender Operational, PowerShell, TaskScheduler, WMI-Activity, BITS-Client, RDP, etc.) exported as Core-ready single-line Event XML for Forensicator-Core's Log Analysis feature
+* Raw artifact collection for Core's Host Artifacts (`-WINARTIFACTS`, opt-in) — raw Shimcache/Amcache/Prefetch/UserAssist/BAM/Autoruns/LNK/Jump List/Shellbag/$MFT/$UsnJrnl/SRUM/Defender quarantine/WER/Windows Search database/Recycle Bin/Notifications/BITS/Windows Timeline artifacts, scheduled task XML, PCA, SetupAPI, User Access Logging, raw browser databases with WebCache, RDP bitmap cache, PowerShell transcripts, OpenSSH, hosts/firewall logs, WLAN profiles (keys redacted), SCCM logs, WSL and opt-in thumbcache, plus each registry hive's own `.LOG1`/`.LOG2` transaction logs for Forensicator Core to replay into a more complete hive — all via a Volume Shadow Copy snapshot to reach locked registry hives, $MFT, $UsnJrnl:$J, SRUDB.dat, Windows.edb, wpndatabase.db, and ActivitiesCache.db
+* Advanced Event Log collection — every event log channel as raw .evtx (plus archived logs, hashed), plus a configurable, richer channel list (Sysmon, Defender Operational, PowerShell, TaskScheduler, WMI-Activity, BITS-Client, RDP, etc.) exported as Core-ready single-line Event XML for Forensicator-Core's Log Analysis feature
 * Windows Defender tamper-protection state and current exclusion configuration, captured as standalone findings
 * Browser history extraction with IOC matching
 * Investigation archive + structured JSON output for Forensicator Core
@@ -286,6 +286,11 @@ Full changelog:
 👉 https://docs.forensicator.io/collector/changelog/
 
 ```bash
+Windows: v4.5.0 (December 2026)
+- CHANGE: -EVTX exports every event log channel holding events as raw .evtx (named as in winevt\Logs), plus archived logs and an evtx-export-manifest.csv with SHA-256s; the configured channels are still exported as Event XML for Log Analysis. logChannels.export_all_channels=false limits the raw export to the configured list.
+- NEW: -WINARTIFACTS collects raw scheduled task XML, Program Compatibility Assistant logs (Windows 11 22H2+), SetupAPI device logs, User Access Logging (Windows Server), and raw browser databases (Chromium-based browsers and Firefox) with the WebCache folder (WebCacheV01.dat). Cookies/autofill only with winArtifacts.collect_browser_sensitive_data; saved passwords never.
+- NEW: -WINARTIFACTS also collects the RDP bitmap cache, PowerShell transcripts (policy folder and default locations), OpenSSH server and per-user .ssh files (never private keys), the hosts file and firewall logs, WLAN profiles with stored keys redacted, SCCM/MECM client logs, and WSL evidence (WSL1 histories and account lists, WSL2 disks recorded, wsl-distributions.csv). Thumbcache/IconCache only with winArtifacts.collect_thumbcache.
+
 Windows: v4.4.0 (December 2026)
 - NEW: -UPLOAD — sends the collection off the host when the run ends: to Amazon S3, Cloudflare R2, or straight into Forensicator Core (findings as an Investigation, -WINARTIFACTS as a Host Artifacts upload), or several at once (-UPLOAD CORE,CLOUDFLARE).
 - NEW: Only short-lived credentials made for one collection are accepted, never from config.json: S3/R2 temporary credentials limited to the collection's folder, or a Core upload token bound to one case and host. New-ForensicatorUploadCredential.ps1 makes them on the analyst's machine.
