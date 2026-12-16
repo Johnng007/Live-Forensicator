@@ -270,7 +270,7 @@ Forensicator generates:
 
 ### Raw artifacts (`-A`)
 
-`-A` copies the artifacts themselves into `<host>/artifacts/LinuxArtifacts/`, ready to upload to Forensicator Core (**Host Artifacts → Upload → Collector folder**, picking the host folder):
+`-A` copies the artifacts themselves into `<host>/artifacts/LinuxArtifacts/`, ready to upload to Forensicator Core: with `-U CORE` straight from the run (see [Sending to Forensicator Core](https://docs.forensicator.io/collector/upload/core/#from-a-linux-host)), or in Core's web interface (**Host Artifacts → Upload → Collector folder**, picking the host folder):
 
 | Folder | Contents |
 |---|---|
@@ -290,6 +290,11 @@ Settings in `config.json`: `raw_max_file_mb`, `raw_log_globs`, `raw_journal_days
 ## ✨ Changelog
 
 ```bash
+v4.6.0
+- NEW: -U / --upload NAME sends the findings (as an Investigation) and the -A artifacts (as a Host Artifacts upload) straight into Forensicator Core when the run ends, in the case of a collection upload token; checked before anything is collected. Needs python3. --upload-only [DIR] finishes an interrupted upload.
+- FIX: Forensicator Core refused every finding: mitre and timeline are now lists, as Core and the Windows collector use.
+- FIX: metadata.json broke when case details contained a quote or backslash.
+
 v4.3.0
 - NEW: -A / --artifacts raw artifact collection with a SHA-256 CollectionManifest, for Forensicator Core's Host Artifacts upload.
 - NEW: Recovers executables of processes running from deleted binaries; login history from wtmp/btmp where last/lastb are no longer installed (Ubuntu 26.04, Debian 13).

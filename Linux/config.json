@@ -287,5 +287,24 @@
     "/var/log/mysql/error.log*",
     "/var/log/fail2ban.log*",
     "/var/log/ufw.log*"
-  ]
+  ],
+  "upload": {
+    "_comment": "Sends the collection to Forensicator Core when the run ends: -U CORE, or enabled=true to upload to default_destinations without the flag. Needs python3. Only a collection upload token is accepted, and never from this file: make one on the case page in Core (Collector Upload Tokens > New token) and set it in the shell before running (export FORENSICATOR_UPLOAD_CORE_UPLOAD_TOKEN=fut_...), or paste it when asked. It can only add data to that one case, expires, and is bound to one host. The findings (investigation/) become an Investigation and the raw artifacts (-A) a Host Artifacts upload, in the token's case; Core's hashes are checked against what was sent. With -e, Core gets the plain data before the collection is encrypted. --upload-only finishes an interrupted upload; parts already in Core (recorded in <host>/core-upload-<name>.json) are not sent again. A destination with a token written here stops the run.",
+    "enabled": false,
+    "default_destinations": [
+      "core"
+    ],
+    "retries": 3,
+    "timeout_seconds": 900,
+    "destinations": {
+      "core": {
+        "_comment": "A Forensicator Core installation (1.4.24 or later). certificate_sha256: the SHA-256 fingerprint of Core's certificate, to trust a self-signed one. allow_insecure: true to accept a plain http:// URL (the token and evidence then travel unencrypted).",
+        "url": "https://core.example.com",
+        "send_findings": true,
+        "send_host_artifacts": true,
+        "certificate_sha256": "",
+        "allow_insecure": false
+      }
+    }
+  }
 }

@@ -25,7 +25,7 @@ PRUNE_PATHS=(-path /proc -o -path /sys -o -path /dev -o -path /run)
 
 # Defining parameters
 usage() {
-    echo "Usage: $0 [-A|--artifacts] [-p|--pcap] [-r|--ram] [-s|--ransom] [-w|--weblogs] [-b|--browser] [-t|--timeline START_DATE END_DATE] [-log|--logfiles LOG_FILES] [-logdir|--logdir LOG_DIR] [-e|--encrypt] [-d|--decrypt] [-u|--usage] [-z|--update] [-name|--name NAME] [-case|--case CASE] [-title|--title TITLE] [-loc|--location LOCATION] [-device|--device DEVICE]"
+    echo "Usage: $0 [-A|--artifacts] [-p|--pcap] [-r|--ram] [-s|--ransom] [-w|--weblogs] [-b|--browser] [-t|--timeline START_DATE END_DATE] [-log|--logfiles LOG_FILES] [-logdir|--logdir LOG_DIR] [-e|--encrypt] [-d|--decrypt] [-u|--usage] [-z|--update] [-name|--name NAME] [-case|--case CASE] [-title|--title TITLE] [-loc|--location LOCATION] [-device|--device DEVICE] [-U|--upload CORE] [--upload-only [FOLDER]]"
     echo "  -A, --artifacts       Collect raw Linux artifacts (files, logs, process table, timeline) with a SHA-256 manifest, for Forensicator Core's Host Artifacts upload"
     echo "  -p, --pcap            Record network traffic for 60 seconds and save as a pcap file"
     echo "  -r, --ram             Extract the system RAM"
@@ -45,6 +45,12 @@ usage() {
     echo "  -title, --title       Supply Investigation title as a flag"
     echo "  -loc, --location      Supply Examination location as a flag"
     echo "  -device, --device     Supply Examination device as a flag"
+    echo "  -U, --upload NAME     Sends the findings and the -A artifacts to Forensicator Core when the run ends (NAME: a"
+    echo "                        destination in config.json's upload block, e.g. CORE). Needs python3 and an upload token"
+    echo "                        from the case page in Core: export FORENSICATOR_UPLOAD_CORE_UPLOAD_TOKEN=fut_..., or paste"
+    echo "                        it when asked. Checked before anything is collected."
+    echo "  --upload-only [DIR]   Finishes an interrupted upload of the last run (or of DIR), without collecting; parts"
+    echo "                        already in Core are not sent again. Use with -U NAME."
     exit 1
 }
 
@@ -81,6 +87,11 @@ green() {
 # print messages in dark cyan color
 cyan() {
     echo -e "\e[36m$@\e[0m"
+}
+
+# print messages in red
+red() {
+    echo -e "\e[31m$1\e[0m"
 }
 
 # print messages in yellow color
@@ -1146,11 +1157,11 @@ write_metadata_json() {
     cat >"$meta_file" <<METAEOF
 {
   "investigation_id": "${inv_id}",
-  "title": "${TITLE}",
-  "operator": "${NAME}",
-  "location": "${LOCATION}",
-  "device": "${DEVICE}",
-  "case_reference": "${CASE}",
+  "title": "$(json_escape "${TITLE}")",
+  "operator": "$(json_escape "${NAME}")",
+  "location": "$(json_escape "${LOCATION}")",
+  "device": "$(json_escape "${DEVICE}")",
+  "case_reference": "$(json_escape "${CASE}")",
   "hostname": "${Hostname}",
   "collection_start_time": "${startdate}",
   "collection_end_time": "${enddate}",
@@ -1158,7 +1169,7 @@ write_metadata_json() {
   "collector_type": "Live-Forensicator",
   "os": {
     "platform": "Linux",
-    "version": "${os_version}",
+    "version": "$(json_escape "${os_version}")",
     "kernel": "${kernel_ver}"
   },
   "network": {
@@ -1282,12 +1293,11 @@ write_finding_json() {
     "level": "informational",
     "reason": "Raw forensic artifact collected for analysis"
   },
-  "mitre": {},
+  "mitre": [],
   "ai_analysis": {"status": "pending"},
-  "timeline": {
-    "collection_timestamp": "${ts}",
-    "event": "artifact_collected"
-  },
+  "timeline": [
+    {"timestamp": "${ts}", "event": "Artifact collected", "event_type": "collection"}
+  ],
   "evidence": ${evidence_json},
   "metadata": {
     "collector": "Live Forensicator",
@@ -1807,6 +1817,20 @@ while [[ $# -gt 0 ]]; do
             RUN_ENCRYPT=1
             shift
             ;;
+        -U|--upload)
+            [[ -n "$2" && "$2" != -* ]] || { echo "Error: $1 needs a destination name, e.g. -U CORE"; usage; }
+            UPLOAD="$2"
+            shift 2
+            ;;
+        --upload-only|-UO)
+            UPLOAD_ONLY="$(hostname)"
+            if [[ -n "$2" && "$2" != -* ]]; then
+                # Relative to where the operator ran the script (it has cd'ed to its own folder).
+                case "$2" in /*) UPLOAD_ONLY="$2" ;; *) UPLOAD_ONLY="${CALLER_DIR}/$2" ;; esac
+                shift
+            fi
+            shift
+            ;;
         -d|--decrypt)
             DECRYPT_FILE="$2"
             decrypt_artifacts "$DECRYPT_FILE"
@@ -1823,6 +1847,53 @@ done
 
 echo ""
 echo ""
+
+#########################################################
+# Upload to Forensicator Core (-U NAME, or upload.enabled)
+#########################################################
+# Checked now, before anything is collected: a destination that is missing from config.json,
+# lacks its token, or whose token Core refuses stops the run here instead of after it. A
+# token asked for is kept in this run's environment only, never written to disk.
+UPLOAD_PY="./Forensicator-Share/forensicator_upload.py"
+UPLOAD_READY=""
+# The destination arguments, in _ua.
+upload_args() {
+    _ua=(--config ./config.json)
+    [[ -n "$UPLOAD" ]] && _ua+=(--upload "$UPLOAD")
+}
+if [[ -n "$UPLOAD_ONLY" ]]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+        red "[!] --upload-only needs python3, which is not installed on this host"
+        exit 1
+    fi
+    [[ -d "$UPLOAD_ONLY" ]] || { red "[!] --upload-only: no collection folder at $UPLOAD_ONLY"; exit 1; }
+    cyan "[*] Finishing the upload of $UPLOAD_ONLY (nothing is collected)"
+    upload_args
+    _exports=$(python3 "$UPLOAD_PY" check "${_ua[@]}" --hostname "$(basename "$UPLOAD_ONLY")")
+    _rc=$?
+    if [[ $_rc -eq 3 ]]; then red "[!] --upload-only needs a destination: add -U CORE, or set upload.enabled in config.json"; exit 1; fi
+    [[ $_rc -eq 0 ]] || exit 1
+    eval "$_exports"
+    python3 "$UPLOAD_PY" send "${_ua[@]}" --host-folder "$UPLOAD_ONLY" --collector "Live Forensicator (Linux)" --resumed
+    exit $?
+fi
+if command -v python3 >/dev/null 2>&1; then
+    upload_args
+    _exports=$(python3 "$UPLOAD_PY" check "${_ua[@]}" --hostname "$Hostname")
+    _rc=$?
+    if [[ $_rc -eq 0 ]]; then
+        eval "$_exports"
+        UPLOAD_READY=1
+        cyan "[*] The findings$( [[ $RUN_ARTIFACTS ]] && echo ' and raw artifacts') will be sent to Forensicator Core when the run ends$( [[ $RUN_ENCRYPT ]] && echo ', before the collection is encrypted')"
+    elif [[ $_rc -ne 3 ]]; then
+        red "[!] Fix the upload setup (config.json, and the token set in this shell), or run without -U. Nothing was collected."
+        exit 1
+    fi
+    unset _exports
+elif [[ -n "$UPLOAD" ]]; then
+    red "[!] -U needs python3, which is not installed on this host. Run without -U and upload the collection in Core's web interface. Nothing was collected."
+    exit 1
+fi
 
 # Prompt for investigator details if not provided
 if [[ -z "$NAME" ]]; then
@@ -3305,6 +3376,22 @@ if [[ -n "$F_bash_history" ]]; then
     printf '%b\n' "$F_bash_history" > "$(hostname)/OTHER/bash_histories.txt"
 fi
 
+# Send to Forensicator Core, before the collection is encrypted.
+UPLOAD_DONE=""
+if [[ $UPLOAD_READY ]]; then
+    echo ""
+    cyan "[*] Sending the collection to Forensicator Core"
+    upload_args
+    if python3 "$UPLOAD_PY" send "${_ua[@]}" --host-folder "$(hostname)" --hostname "$Hostname" \
+        --case "$CASE" --title "$TITLE" --operator "$NAME" --collector "Live Forensicator (Linux)" \
+        --collector-version "$MyVersion" --collector-path "$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")" ${RUN_ENCRYPT:+--encrypted}; then
+        UPLOAD_DONE=1
+    else
+        red "[!] Not everything reached Forensicator Core. To send the rest later (parts already there are not sent again):"
+        red "[!]   sudo ./Forensicator.sh --upload-only -U ${UPLOAD:-<destination>}"
+    fi
+fi
+
 # Optional encryption
 if [[ $RUN_ENCRYPT ]]; then
     encrypt_artifacts
@@ -3329,5 +3416,9 @@ echo  "      MEDIUM     : ${F_DETECTION_MEDIUM:-0}"
 echo  "      LOW        : ${F_DETECTION_LOW:-0}"
 green "[!] ============================================================"
 green "[!]  Open $Hostname/index.html in a browser to view results"
-green "[!]  Upload ${Hostname}_findings.zip to Forensicator Core"
+if [[ $UPLOAD_DONE ]]; then
+    green "[!]  Sent to Forensicator Core"
+else
+    green "[!]  Upload ${Hostname}_findings.zip to Forensicator Core"
+fi
 green "[!] ============================================================"

@@ -931,12 +931,11 @@ write_finding_json() {
     "level": "informational",
     "reason": "Raw forensic artifact collected for analysis"
   },
-  "mitre": {},
+  "mitre": [],
   "ai_analysis": {"status": "pending"},
-  "timeline": {
-    "collection_timestamp": "${ts}",
-    "event": "artifact_collected"
-  },
+  "timeline": [
+    {"timestamp": "${ts}", "event": "Artifact collected", "event_type": "collection"}
+  ],
   "evidence": ${evidence_json},
   "metadata": {
     "collector": "Live Forensicator",

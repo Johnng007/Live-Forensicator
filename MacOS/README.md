@@ -281,6 +281,9 @@ Forensicator generates:
 ## ✨ Changelog
 
 ```bash
+v4.6.0
+- FIX: Forensicator Core refused every finding: mitre and timeline are now lists, as Core and the Windows collector use.
+
 v4.3.0
 - NEW: -A / --artifacts raw artifact collection for Forensicator Core's Host Artifacts (account records, launch and login items, code signatures, TCC, quarantine events, KnowledgeC, XProtect, FSEvents, histories, processes, unified log exports, filesystem timeline) with a SHA-256 manifest.
 - FIX: The report and detection engine no longer break on the bash 3.2 that macOS ships (bash 4-only syntax).
