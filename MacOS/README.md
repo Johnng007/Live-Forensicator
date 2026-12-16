@@ -281,6 +281,11 @@ Forensicator generates:
 ## ✨ Changelog
 
 ```bash
+v4.7.0
+- NEW: -U AWS / -U CLOUDFLARE upload the collection to an Amazon S3 or Cloudflare R2 bucket (<host>.zip, or with -e the encrypted archive and its key), with the chain-of-custody manifest and receipt hash, as on Windows. Each bucket gets a test upload to the collection's own folder before anything is collected; nothing on the bucket is replaced; each file is read back and checked. Several destinations: -U CORE,CLOUDFLARE.
+- NEW: -UF / --upload-folder uploads other folders or files (disk images, logs) with the collection; --upload-only also finishes S3/R2 uploads, after -e too.
+- NEW: new_upload_credential.py makes the short-lived S3, R2 and Core credentials on the analyst's machine (the Python New-ForensicatorUploadCredential.ps1).
+
 v4.6.0
 - NEW: -U / --upload NAME sends the findings and the -A artifacts straight into Forensicator Core when the run ends, in the case of a collection upload token; checked before anything is collected. Needs python3 (Command Line Tools). --upload-only [DIR] finishes an interrupted upload.
 - FIX: Forensicator Core refused every finding: mitre and timeline are now lists, as Core and the Windows collector use.

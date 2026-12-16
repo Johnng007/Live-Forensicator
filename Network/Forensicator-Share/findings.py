@@ -19,7 +19,7 @@ import knowledge_base
 
 logger = logging.getLogger("forensicator.network")
 
-MODULE_VERSION = "1.1.0"
+MODULE_VERSION = "1.2.0"
 
 
 def _now() -> str:

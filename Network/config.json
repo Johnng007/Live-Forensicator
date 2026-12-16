@@ -83,14 +83,29 @@
     "custom_malicious_ips_file": "Forensicator-Share/custom_malicious_ips.txt"
   },
   "upload": {
-    "_comment": "Sends each device's findings to Forensicator Core when the run ends: --upload CORE, or enabled=true to upload to default_destinations without the flag. Only a collection upload token is accepted, and never from this file: make one on the case page in Core (Collector Upload Tokens > New token) and set it in the shell before running (export FORENSICATOR_UPLOAD_CORE_UPLOAD_TOKEN=fut_...), or paste it when asked. A run that collects several devices needs a token made with \"One host only\" turned off (revoke it when the run is done). Each device becomes its own Investigation in the token's case, under its hostname; Core's hashes are checked against what was sent. With --encrypt, Core gets the plain data before the output is encrypted. --upload-only finishes an interrupted upload; parts already in Core (recorded in <device>/core-upload-<name>.json) are not sent again. A destination with a token written here stops the run.",
+    "_comment": "Uploads when the run ends: --upload CORE (or AWS, CLOUDFLARE; several as CLOUDFLARE,CORE), or enabled=true to upload to default_destinations without the flag. Only short-lived credentials made for this collection are accepted, and never from this file: for aws/cloudflare, make them on your own machine with new_upload_credential.py --any-host (a network run uploads each device under its own folder, named after the hostname the device reports, so the credentials must cover the whole case) and paste the three export lines it prints into the shell before running (or paste the values when asked); for core, an upload token from the case page in Core (FORENSICATOR_UPLOAD_CORE_UPLOAD_TOKEN, or asked for), made with \"One host only\" turned off when the run collects several devices. A destination with credentials written here stops the run. Core: each device becomes its own Investigation in the token's case; with --encrypt, Core gets the plain data before the output is encrypted. aws/cloudflare: each device's folder is uploaded as <device>.zip under its own remote_path ({hostname} is the device's name); with --encrypt, the run's one encrypted archive and <case>_ENCRYPTION_KEY.txt's key (as network_decryption-key.txt) instead, under {hostname} = network. Every file is hashed into upload-manifest.json / upload-manifest.sha256 (kept in the device folder, or <case>_upload/ with --encrypt) before upload; nothing already on a destination is replaced, and the SHA-256 printed at the end is the receipt to confirm with the recipient. --upload-only finishes an interrupted upload. upload_decryption_key=false keeps the key local; key_destination sends it to another destination. remote_path accepts {case}, {hostname}, {timestamp}, {date}, {operator}; keep {case} before any other value, so credentials can be limited to one case's folder.",
     "enabled": false,
     "default_destinations": [
       "core"
     ],
+    "remote_path": "forensicator/{case}/{hostname}/{timestamp}",
+    "upload_decryption_key": true,
+    "key_destination": "",
     "retries": 3,
     "timeout_seconds": 900,
     "destinations": {
+      "aws": {
+        "_comment": "Amazon S3. Credentials: new_upload_credential.py --provider aws (STS, limited to this collection's folder, no delete).",
+        "bucket": "",
+        "region": "us-east-1",
+        "storage_class": ""
+      },
+      "cloudflare": {
+        "_comment": "Cloudflare R2. Credentials: new_upload_credential.py --provider cloudflare (R2 temporary credentials, limited to this collection's folder). jurisdiction: eu or fedramp for those R2 regions.",
+        "account_id": "",
+        "bucket": "",
+        "jurisdiction": ""
+      },
       "core": {
         "_comment": "A Forensicator Core installation (1.4.24 or later). certificate_sha256: the SHA-256 fingerprint of Core's certificate, to trust a self-signed one. allow_insecure: true to accept a plain http:// URL (the token and evidence then travel unencrypted). send_host_artifacts has no effect here: network devices have no host artifacts.",
         "url": "https://core.example.com",

@@ -151,20 +151,33 @@ No extra dependency — HTTP calls go through Python's own standard library. A s
 
 ---
 
-## 📤 Upload to Forensicator Core
+## 📤 Upload
 
-`--upload CORE` sends each device's findings straight into a Forensicator Core case when the run ends, as one Investigation per device. Set the Core `url` in `config.json`'s `upload` block, then give the run a collection upload token from the case page in Core (never an API key, never written in `config.json`):
+`--upload` sends the collection off this machine when the run ends, to the destinations in `config.json`'s `upload` block:
+
+| `--upload` | Destination | What it receives |
+|---|---|---|
+| `CORE` | Forensicator Core | Each device's findings as its own Investigation, in the case of the upload token |
+| `AWS`, `CLOUDFLARE` | Amazon S3, Cloudflare R2 | Each device's folder as `<device>.zip`, or with `--encrypt` the run's encrypted archive and its key, with an upload manifest and a receipt hash |
+
+Several: `--upload CORE,CLOUDFLARE`. Only short-lived credentials are accepted, never from `config.json`. Make them on your own machine with `new_upload_credential.py`, then paste the `export` lines it prints:
 
 ```bash
-export FORENSICATOR_UPLOAD_CORE_UPLOAD_TOKEN='fut_...'
-python3 Forensicator.py -case IR-2026-031 -name "J. Doe" --upload CORE
+# on your own machine: S3/R2 credentials for the whole case (each device is filed under the hostname it reports)
+./new_upload_credential.py --provider cloudflare --bucket evidence --account-id <id> --parent-access-key-id <key> --case IR-2026-031 --any-host
+# or a Core upload token for several hosts
+./new_upload_credential.py --provider core --core-url https://core.example.com --case IR-2026-031 --any-host
+
+# on the collecting machine, after pasting the export lines
+python3 Forensicator.py -case IR-2026-031 -name "J. Doe" --upload CORE,CLOUDFLARE
 ```
 
-- The token is checked before anything is collected. A run with several devices needs a token made with **One host only** turned off.
-- Core's hashes are checked against what was sent. `--upload-only` (with `--upload CORE`) finishes an interrupted upload; devices already in Core are skipped.
-- With `--encrypt`, Core gets the plain findings first.
+- Everything is checked before anything is collected: Core's token (a run with several devices needs one made for several hosts), and each bucket, with a test upload into the case's folder.
+- Core's hashes are checked against what was sent; on S3/R2 each file is read back and checked, and nothing is ever replaced.
+- With `--encrypt`, Core gets the plain findings first, and S3/R2 get only the encrypted archive.
+- `--upload-only` finishes an interrupted upload; what already arrived is skipped.
 
-See [Sending to Forensicator Core](https://docs.forensicator.io/collector/upload/core/#from-network-devices).
+See [Uploading the Collection](https://docs.forensicator.io/collector/upload/#from-linux-macos-and-network-devices).
 
 ## 🔒 Encryption
 

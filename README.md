@@ -286,6 +286,10 @@ Full changelog:
 👉 https://docs.forensicator.io/collector/changelog/
 
 ```bash
+Linux and macOS: v4.7.0, Network devices: 1.2.0 (December 2026)
+- NEW: -U AWS / -U CLOUDFLARE (network: --upload AWS / CLOUDFLARE) upload the collection to Amazon S3 or Cloudflare R2, as Windows' -UPLOAD does: <host>.zip (one per network device) or, with -e, the encrypted archive and its key, with the upload manifest and receipt hash. Buckets are checked with a test upload before anything is collected; nothing is replaced; every file is verified. -UF uploads additional folders (Linux, macOS); --upload-only also finishes S3/R2 uploads.
+- NEW: new_upload_credential.py makes the short-lived S3, R2 and Core credentials on the analyst's machine.
+
 Linux and macOS: v4.6.0, Network devices: 1.1.0 (December 2026)
 - NEW: -U / --upload CORE (network: --upload CORE) sends the findings and -A artifacts straight into a Forensicator Core case when the run ends (upload token, checked before collecting; one Investigation per network device); --upload-only finishes an interrupted upload.
 - FIX: Forensicator Core refused every Linux, macOS and network finding (mitre/timeline/evidence layout); macOS metadata.json now uses the field names Core reads.
