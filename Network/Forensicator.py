@@ -31,6 +31,7 @@ import ai_client  # noqa: E402
 import archive  # noqa: E402
 import case_summary as case_summary_module  # noqa: E402
 import findings  # noqa: E402
+import forensicator_upload as upload  # noqa: E402
 import report  # noqa: E402
 import structured_log  # noqa: E402
 import threat_intel  # noqa: E402
@@ -77,6 +78,14 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--no-report", dest="no_report", action="store_true", help="Skip HTML report generation")
     parser.add_argument("--max-workers", dest="max_workers", type=int, default=4,
                          help="Max devices to collect from concurrently (default 4)")
+    parser.add_argument("--upload", dest="upload", default="",
+                        help="Send each device's findings to the Forensicator Core destination NAME in config.json's upload block "
+                             "(e.g. --upload CORE) when the run ends. Needs an upload token from the case page in Core "
+                             "(FORENSICATOR_UPLOAD_CORE_UPLOAD_TOKEN, or pasted when asked); for several devices, one made "
+                             "for several hosts. Checked before anything is collected.")
+    parser.add_argument("--upload-only", dest="upload_only", nargs="?", const="", default=None, metavar="DIR",
+                        help="Finish an interrupted upload, without collecting: every device folder under DIR "
+                             "(default: --output-dir), or DIR itself if it is one device's folder. Use with --upload NAME.")
     parser.add_argument("--encrypt", dest="encrypt", action="store_true",
                          help="AES-256-CBC encrypt the output directory into a single archive after collection (requires openssl)")
     return parser.parse_args(argv)
@@ -265,6 +274,7 @@ def collect_device(case: str, device: Dict[str, Any], rules_config: Dict[str, bo
 
         summary["ok"] = True
         summary["findings_written"] = written
+        summary["output_dir"] = str(device_dir)
         return summary, device_findings
     except Exception as exc:
         # Genuinely never raise out of here (brief §8) — a bug in a
@@ -276,8 +286,60 @@ def collect_device(case: str, device: Dict[str, Any], rules_config: Dict[str, bo
         return summary, device_findings
 
 
+def upload_destinations(args: argparse.Namespace, device_count: int) -> Optional[List[Dict[str, Any]]]:
+    """The Forensicator Core destinations this run sends to, checked now (token valid, case open,
+    token usable for this many devices). [] when no upload is asked for; None when the upload
+    is asked for but not ready (the run must stop before collecting)."""
+    try:
+        config = upload.load_config(args.config_path)
+        names = upload.upload_targets(config, args.upload)
+        if not names:
+            return []
+        dests = [upload.resolve_destination(config, n, prompt=True) for n in names]
+        for d in dests:
+            session = upload.check_core(d, None)
+            if session.get("singleHost") and device_count > 1:
+                raise upload.UploadError(
+                    "Destination '%s': this upload token is for one host, and this run collects %d devices. Make a token "
+                    "on the case page in Core with \"One host only\" turned off, and revoke it when the run is done." % (d["name"], device_count))
+            flog(f"Forensicator Core at {d['url']} accepted the upload token", level="SUCCESS", section="Upload")
+        return dests
+    except upload.UploadError as exc:
+        flog(f"Upload is not set up: {exc}", level="ERROR", section="Upload")
+        return None
+
+
+def upload_devices(dests: List[Dict[str, Any]], folders: List[str], args: argparse.Namespace, resumed: bool = False) -> bool:
+    """Sends each device folder's findings to Core. True when everything is there."""
+    all_ok = True
+    for folder in folders:
+        case_info, metadata = upload.collection_details(
+            folder, case=args.case or "", title=args.title or "", operator=args.name or "",
+            collector="Live Forensicator (Network)", collector_version=findings.MODULE_VERSION,
+            collector_path=str(Path(__file__).resolve()), encrypted=bool(args.encrypt), resumed=resumed)
+        flog(f"Sending {case_info['hostname']} to Forensicator Core", level="INFO", section="Upload")
+        if not upload.send_folder(dests, folder, case_info, metadata, host_artifacts=False):
+            all_ok = False
+    return all_ok
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
+
+    if args.upload_only is not None:
+        root = Path(args.upload_only or args.output_dir)
+        folders = [str(root)] if (root / "investigation").is_dir() else sorted(
+            str(p) for p in root.iterdir() if p.is_dir() and (p / "investigation").is_dir()) if root.is_dir() else []
+        if not folders:
+            flog(f"--upload-only: no device collection under {root}", level="ERROR", section="Upload")
+            return 1
+        dests = upload_destinations(args, len(folders))
+        if not dests:
+            if dests == []:
+                flog("--upload-only needs a destination: add --upload CORE, or set upload.enabled in config.json", level="ERROR", section="Upload")
+            return 1
+        flog(f"Finishing the upload of {len(folders)} device collection(s) under {root} (nothing is collected)", level="INFO", section="Upload")
+        return 0 if upload_devices(dests, folders, args, resumed=True) else 2
     run_started_at = datetime.now()
 
     try:
@@ -293,6 +355,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not devices:
         flog("No devices to collect from — check config.json's devices[] list or pass --host.", level="ERROR", section="Config")
         return 1
+
+    upload_dests = upload_destinations(args, len(devices))
+    if upload_dests is None:
+        flog("Fix the upload setup (config.json, and the token set in this shell), or run without --upload. Nothing was collected.",
+             level="ERROR", section="Upload")
+        return 1
+    if upload_dests:
+        flog("Each device's findings will be sent to Forensicator Core when the run ends"
+             + (", before the output is encrypted" if args.encrypt else ""), level="INFO", section="Upload")
 
     case = args.case or "UNSPECIFIED-CASE"
     rules_config = config.get("detection_rules", {})
@@ -358,6 +429,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     flog(f"Output under: {output_root}/<hostname-or-ip>/ (artifacts/, investigation/, reports/index.html, investigation.zip, Readme.txt)",
          level="INFO", section="Collection")
 
+    upload_ok = True
+    if upload_dests:
+        sent = [r["output_dir"] for r in results if r.get("ok") and r.get("output_dir")]
+        upload_ok = upload_devices(upload_dests, sent, args)
+        if upload_ok:
+            flog(f"{len(sent)} device(s) sent to Forensicator Core", level="SUCCESS", section="Upload")
+        else:
+            flog("Not everything reached Forensicator Core. To send the rest later (parts already there are not sent again): "
+                 f"python3 Forensicator.py --upload-only --upload {args.upload or '<destination>'} --output-dir {output_root}",
+                 level="ERROR", section="Upload")
+
     if args.encrypt:
         encrypted = archive.encrypt_output(output_root, case)
         if encrypted:
@@ -374,7 +456,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         flog(f"Structured logs saved to {log_dir}", level="INFO", section="Logging",
              detail=f"{run_label}_structured.json/.csv")
 
-    return 0 if ok_count > 0 else 1
+    if ok_count == 0:
+        return 1
+    return 0 if upload_ok else 2
 
 
 if __name__ == "__main__":

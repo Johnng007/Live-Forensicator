@@ -536,6 +536,7 @@ def check_core(dest, hostname):
     except ValueError:
         pass
     log("[*] Upload token for case %s, valid until %s%s" % (case_label(c), until, "" if s.get("singleHost") else ", for several hosts"))
+    return s
 
 
 def state_path(folder, dest):
@@ -731,7 +732,7 @@ def send_host_artifacts(dest, folder, case_id, case, metadata, state):
         log("[+] Core matched %d file(s) against the collection manifest" % integrity["verified"], "SUCCESS")
 
 
-def core_upload(dest, folder, case, metadata):
+def core_upload(dest, folder, case, metadata, host_artifacts=True):
     """Sends what the destination asks for from the finished collection in folder. True when
     every part is in Core."""
     state = read_state(folder, dest)
@@ -754,7 +755,7 @@ def core_upload(dest, folder, case, metadata):
         except (UploadError, OSError) as e:
             ok = False
             log("[!] Findings not uploaded to Core %s: %s" % (dest["url"], e), "ERROR")
-    if dest["send_host_artifacts"]:
+    if dest["send_host_artifacts"] and host_artifacts:
         try:
             send_host_artifacts(dest, folder, c["id"], case, metadata, state)
         except (UploadError, OSError) as e:
@@ -800,32 +801,24 @@ def file_sha256(path):
     return h.hexdigest()
 
 
-def cmd_send(args):
-    folder = os.path.abspath(args.host_folder)
-    if not os.path.isdir(folder):
-        log("[!] Nothing uploaded: %s is not a folder" % folder, "ERROR")
-        return 1
-    if not os.path.isdir(os.path.join(folder, "investigation")) and any(n.endswith(".forensicator") for n in os.listdir(os.path.dirname(folder) or ".")):
-        log("[!] Not sent to Forensicator Core: the collection in %s is encrypted. Decrypt it and upload the findings and the artifacts folder in Core's web interface." % folder, "ERROR")
-        return 1
-    try:
-        dests = destinations(args, prompt=False)
-    except UploadError as e:
-        log("[!] Nothing uploaded: %s" % e, "ERROR")
-        return 1
+def collection_details(folder, hostname="", case="", title="", operator="", collector="", collector_version="",
+                       collector_path="", encrypted=False, resumed=False):
+    """The case details and chain-of-custody record for a collection folder: from its
+    investigation/metadata.json (any collector's layout), overridden by what is given."""
     meta = {}
-    mpath = os.path.join(folder, "investigation", "metadata.json")
     try:
-        with open(mpath, encoding="utf-8-sig") as f:
+        with open(os.path.join(folder, "investigation", "metadata.json"), encoding="utf-8-sig") as f:
             meta = json.load(f)
     except (OSError, ValueError):
         meta = {}
-    hostname = args.hostname or meta.get("hostname") or os.path.basename(folder)
-    case = {
-        "reference": args.case or meta.get("case_reference") or meta.get("case"),
-        "title": args.title or meta.get("title"),
+    if not isinstance(meta, dict):
+        meta = {}
+    hostname = hostname or meta.get("hostname") or os.path.basename(os.path.abspath(folder))
+    case_info = {
+        "reference": case or meta.get("case_reference") or meta.get("case"),
+        "title": title or meta.get("title") or meta.get("exhibit_reference"),
         "hostname": hostname,
-        "operator": args.operator or meta.get("operator"),
+        "operator": operator or meta.get("operator") or meta.get("examiner_name"),
     }
     net = meta.get("network") if isinstance(meta.get("network"), dict) else {}
     try:
@@ -833,34 +826,74 @@ def cmd_send(args):
     except Exception:
         run_as = None
     collector_sha = None
-    if args.collector_path and os.path.isfile(args.collector_path):
+    if collector_path and os.path.isfile(collector_path):
         try:
-            collector_sha = file_sha256(args.collector_path)
+            collector_sha = file_sha256(collector_path)
         except OSError:
             pass
+    ips = net.get("local_ip")
     metadata = {
-        "case": case["reference"], "title": case["title"], "operator": case["operator"], "hostname": hostname,
-        "ip_addresses": [net["local_ip"]] if net.get("local_ip") else [],
+        "case": case_info["reference"], "title": case_info["title"], "operator": case_info["operator"], "hostname": hostname,
+        "ip_addresses": [ip for ip in ([ips] if isinstance(ips, str) else (ips or [])) if ip],
         "run_as": run_as,
-        "collector": args.collector or meta.get("collector_type") or "Live Forensicator",
-        "collector_version": args.collector_version or meta.get("collector_version"),
+        "collector": collector or meta.get("collector_type") or "Live Forensicator",
+        "collector_version": collector_version or meta.get("collector_version") or meta.get("script_version"),
         "collector_sha256": collector_sha,
-        "collection_start_time": meta.get("collection_start_time"),
-        "collection_end_time": meta.get("collection_end_time"),
+        # macOS collectors before 4.6.0 wrote start_time/end_time.
+        "collection_start_time": meta.get("collection_start_time") or meta.get("start_time"),
+        "collection_end_time": meta.get("collection_end_time") or meta.get("end_time"),
         "timezone": time.strftime("%Z"),
-        "encrypted": bool(args.encrypted),
+        "encrypted": bool(encrypted),
     }
-    if args.resumed:
+    if resumed:
         metadata["resumed_by"] = run_as
+    return case_info, metadata
+
+
+def send_folder(dests, folder, case_info, metadata, host_artifacts=True):
+    """Sends one collection folder to every destination. True when everything is in Core."""
     all_ok = True
     for d in dests:
         try:
-            if not core_upload(d, folder, case, metadata):
+            if not core_upload(d, folder, case_info, metadata, host_artifacts=host_artifacts):
                 all_ok = False
         except Exception as e:  # never lose the collection's run to an upload bug
             all_ok = False
             log("[!] Upload to Forensicator Core failed: %s" % e, "ERROR")
-    return 0 if all_ok else 2
+    return all_ok
+
+
+def encrypted_instead(folder):
+    """The encrypted archive that replaced this collection folder, if any."""
+    parent = os.path.dirname(os.path.abspath(folder)) or "."
+    if os.path.isdir(os.path.join(folder, "investigation")) or not os.path.isdir(parent):
+        return None
+    base = os.path.basename(os.path.abspath(folder))
+    for n in os.listdir(parent):
+        if n.startswith(base + "_") and n.endswith(".forensicator"):
+            return n
+    return None
+
+
+def cmd_send(args):
+    folder = os.path.abspath(args.host_folder)
+    enc = encrypted_instead(folder)
+    if enc:
+        log("[!] Not sent to Forensicator Core: the collection is encrypted (%s). Decrypt it (-d), then run --upload-only on the decrypted folder, or upload the findings and the artifacts folder in Core's web interface." % enc, "ERROR")
+        return 1
+    if not os.path.isdir(folder):
+        log("[!] Nothing uploaded: %s is not a folder" % folder, "ERROR")
+        return 1
+    try:
+        dests = destinations(args, prompt=False)
+    except UploadError as e:
+        log("[!] Nothing uploaded: %s" % e, "ERROR")
+        return 1
+    case_info, metadata = collection_details(
+        folder, hostname=args.hostname, case=args.case, title=args.title, operator=args.operator,
+        collector=args.collector, collector_version=args.collector_version, collector_path=args.collector_path,
+        encrypted=args.encrypted, resumed=args.resumed)
+    return 0 if send_folder(dests, folder, case_info, metadata) else 2
 
 
 def main(argv=None):

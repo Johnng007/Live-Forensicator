@@ -19,7 +19,7 @@ import knowledge_base
 
 logger = logging.getLogger("forensicator.network")
 
-MODULE_VERSION = "1.0.0"
+MODULE_VERSION = "1.1.0"
 
 
 def _now() -> str:
@@ -135,8 +135,54 @@ def write_finding_json(finding: Dict[str, Any], output_root: Path) -> Path:
     out_dir = output_root / host_label / "investigation" / category
     out_dir.mkdir(parents=True, exist_ok=True)
     out_file = out_dir / f"{check_name}-finding.json"
-    out_file.write_text(json.dumps(finding, indent=2), encoding="utf-8")
+    out_file.write_text(json.dumps(to_core_layout(finding), indent=2), encoding="utf-8")
     return out_file
+
+
+def to_core_layout(finding: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    The finding as written to disk: the layout Forensicator Core (and the Windows, Linux and
+    macOS collectors) use, where mitre, timeline and evidence are lists. In memory this module
+    keeps them as single objects (the report, rules and AI client read them that way); Core
+    refuses a finding whose mitre/timeline/evidence is not a list.
+    """
+    out = dict(finding)
+    mitre = finding.get("mitre")
+    if isinstance(mitre, dict):
+        out["mitre"] = [{k: v for k, v in mitre.items() if v is not None}] if mitre.get("technique_id") else []
+    timeline = finding.get("timeline")
+    if isinstance(timeline, dict):
+        out["timeline"] = [{
+            "timestamp": timeline.get("collection_timestamp"),
+            "event": "Artifact collected",
+            "event_type": "collection",
+        }]
+    evidence = finding.get("evidence")
+    if isinstance(evidence, dict):
+        parsed = evidence.get("parsed")
+        if isinstance(parsed, list) and parsed and all(isinstance(r, dict) for r in parsed):
+            rows = parsed
+        elif isinstance(parsed, dict) and parsed:
+            rows = [parsed]
+        else:
+            raw = evidence.get("raw")
+            lines = raw.splitlines() if isinstance(raw, str) else []
+            rows = [{"data": line} for line in lines if line.strip()]
+        out["evidence"] = rows
+        # What the device returned, as it returned it, stays with the finding.
+        out["evidence_raw"] = evidence.get("raw")
+        out["evidence_collected_at"] = evidence.get("collected_at")
+    return out
+
+
+def _without_nulls(value: Any) -> Any:
+    """metadata.json without null values: Core reads its fields as optional strings, and a
+    null in one makes it set the whole typed metadata aside."""
+    if isinstance(value, dict):
+        return {k: _without_nulls(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_without_nulls(v) for v in value if v is not None]
+    return value
 
 
 def write_metadata_json(
@@ -198,7 +244,7 @@ def write_metadata_json(
     out_dir = output_root / host_label / "investigation"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_file = out_dir / "metadata.json"
-    out_file.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    out_file.write_text(json.dumps(_without_nulls(metadata), indent=2), encoding="utf-8")
     return out_file
 
 

@@ -151,6 +151,21 @@ No extra dependency — HTTP calls go through Python's own standard library. A s
 
 ---
 
+## 📤 Upload to Forensicator Core
+
+`--upload CORE` sends each device's findings straight into a Forensicator Core case when the run ends, as one Investigation per device. Set the Core `url` in `config.json`'s `upload` block, then give the run a collection upload token from the case page in Core (never an API key, never written in `config.json`):
+
+```bash
+export FORENSICATOR_UPLOAD_CORE_UPLOAD_TOKEN='fut_...'
+python3 Forensicator.py -case IR-2026-031 -name "J. Doe" --upload CORE
+```
+
+- The token is checked before anything is collected. A run with several devices needs a token made with **One host only** turned off.
+- Core's hashes are checked against what was sent. `--upload-only` (with `--upload CORE`) finishes an interrupted upload; devices already in Core are skipped.
+- With `--encrypt`, Core gets the plain findings first.
+
+See [Sending to Forensicator Core](https://docs.forensicator.io/collector/upload/core/#from-network-devices).
+
 ## 🔒 Encryption
 
 `--encrypt` tars the entire output directory, encrypts it with `openssl enc -aes-256-cbc -pbkdf2 -iter 100000`, and writes the random key to `<case>_ENCRYPTION_KEY.txt` next to the archive, The unencrypted tarball is deleted once encryption succeeds. Requires `openssl` on the collecting machine; if it's missing, collection still completes and a warning is logged — output is simply left unencrypted.

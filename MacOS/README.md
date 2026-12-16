@@ -282,7 +282,9 @@ Forensicator generates:
 
 ```bash
 v4.6.0
+- NEW: -U / --upload NAME sends the findings and the -A artifacts straight into Forensicator Core when the run ends, in the case of a collection upload token; checked before anything is collected. Needs python3 (Command Line Tools). --upload-only [DIR] finishes an interrupted upload.
 - FIX: Forensicator Core refused every finding: mitre and timeline are now lists, as Core and the Windows collector use.
+- FIX: metadata.json uses the field names Core reads (os was a plain string, which made Core set the collection's details aside).
 
 v4.3.0
 - NEW: -A / --artifacts raw artifact collection for Forensicator Core's Host Artifacts (account records, launch and login items, code signatures, TCC, quarantine events, KnowledgeC, XProtect, FSEvents, histories, processes, unified log exports, filesystem timeline) with a SHA-256 manifest.

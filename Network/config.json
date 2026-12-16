@@ -81,5 +81,24 @@
     "malicious_ip_max_age_days": 7,
     "malicious_ips_cache_file": "Forensicator-Share/malicious_ips_cache.txt",
     "custom_malicious_ips_file": "Forensicator-Share/custom_malicious_ips.txt"
+  },
+  "upload": {
+    "_comment": "Sends each device's findings to Forensicator Core when the run ends: --upload CORE, or enabled=true to upload to default_destinations without the flag. Only a collection upload token is accepted, and never from this file: make one on the case page in Core (Collector Upload Tokens > New token) and set it in the shell before running (export FORENSICATOR_UPLOAD_CORE_UPLOAD_TOKEN=fut_...), or paste it when asked. A run that collects several devices needs a token made with \"One host only\" turned off (revoke it when the run is done). Each device becomes its own Investigation in the token's case, under its hostname; Core's hashes are checked against what was sent. With --encrypt, Core gets the plain data before the output is encrypted. --upload-only finishes an interrupted upload; parts already in Core (recorded in <device>/core-upload-<name>.json) are not sent again. A destination with a token written here stops the run.",
+    "enabled": false,
+    "default_destinations": [
+      "core"
+    ],
+    "retries": 3,
+    "timeout_seconds": 900,
+    "destinations": {
+      "core": {
+        "_comment": "A Forensicator Core installation (1.4.24 or later). certificate_sha256: the SHA-256 fingerprint of Core's certificate, to trust a self-signed one. allow_insecure: true to accept a plain http:// URL (the token and evidence then travel unencrypted). send_host_artifacts has no effect here: network devices have no host artifacts.",
+        "url": "https://core.example.com",
+        "send_findings": true,
+        "send_host_artifacts": true,
+        "certificate_sha256": "",
+        "allow_insecure": false
+      }
+    }
   }
 }

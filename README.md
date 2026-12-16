@@ -286,9 +286,9 @@ Full changelog:
 👉 https://docs.forensicator.io/collector/changelog/
 
 ```bash
-Linux: v4.6.0 (December 2026)
-- NEW: -U / --upload CORE sends the findings and -A artifacts straight into a Forensicator Core case when the run ends (upload token, checked before collecting); --upload-only finishes an interrupted upload.
-- FIX: Forensicator Core refused Linux and macOS findings (mitre/timeline layout); macOS v4.6.0 carries the same fix.
+Linux and macOS: v4.6.0, Network devices: 1.1.0 (December 2026)
+- NEW: -U / --upload CORE (network: --upload CORE) sends the findings and -A artifacts straight into a Forensicator Core case when the run ends (upload token, checked before collecting; one Investigation per network device); --upload-only finishes an interrupted upload.
+- FIX: Forensicator Core refused every Linux, macOS and network finding (mitre/timeline/evidence layout); macOS metadata.json now uses the field names Core reads.
 
 Windows: v4.5.0 (December 2026)
 - CHANGE: -EVTX exports every event log channel holding events as raw .evtx (named as in winevt\Logs), plus archived logs and an evtx-export-manifest.csv with SHA-256s; the configured channels are still exported as Event XML for Log Analysis. logChannels.export_all_channels=false limits the raw export to the configured list.
